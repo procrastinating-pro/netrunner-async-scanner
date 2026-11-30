@@ -14,12 +14,13 @@ use ratatui::{
     },
     Frame, Terminal,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::{self, Stdout};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,7 +48,22 @@ const NMAP_MAC_PREFIXES_URL: &str =
     "https://raw.githubusercontent.com/nmap/nmap/master/nmap-mac-prefixes";
 const IEEE_OUI_URL: &str = "https://standards-oui.ieee.org/oui/oui.txt";
 const DEFAULT_REPORTS_DIR: &str = "reports";
+const INVENTORY_DB_FILE: &str = "inventory_db.json";
 
+const ROLE_PRESETS: &[&str] = &[
+    "",
+    "ROUTER / GATEWAY",
+    "NET_INFRA",
+    "SERVER / SBC",
+    "NAS / STORAGE",
+    "WORKSTATION",
+    "IOT_NODE",
+    "PRINTER",
+    "MOBILE",
+    "OTHER",
+];
+
+// === BAZA OUI ===
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OuiDbState {
     Loading,
@@ -98,6 +114,7 @@ impl OuiDatabase {
     }
 }
 
+// === STRUKTURY SKANERA ===
 #[derive(Clone)]
 struct InterfaceSubnet {
     iface: String,
@@ -168,94 +185,6 @@ impl PortRangeMode {
     }
 }
 
-fn parse_target_ips(spec: &str) -> Result<Vec<Ipv4Addr>, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("Lista adresów IP jest pusta (np. 192.168.1.1,192.168.1.25)".to_string());
-    }
-
-    let mut set: BTreeSet<Ipv4Addr> = BTreeSet::new();
-    for part in trimmed.split(',') {
-        let ip_str = part.trim();
-        if ip_str.is_empty() {
-            return Err("Niepoprawny przecinek na liście IP".to_string());
-        }
-        let ip: Ipv4Addr = ip_str
-            .parse()
-            .map_err(|_| format!("Niepoprawny adres IPv4: '{ip_str}'"))?;
-        set.insert(ip);
-    }
-
-    Ok(set.into_iter().collect())
-}
-
-fn parse_custom_ports(spec: &str) -> Result<Vec<u16>, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("Własny zakres portów jest pusty (np. 22,80,443,8000-8080)".to_string());
-    }
-
-    let mut set: BTreeSet<u16> = BTreeSet::new();
-
-    for token in trimmed.split(',') {
-        let item = token.trim();
-        if item.is_empty() {
-            return Err("Niepoprawny przecinek w liście portów".to_string());
-        }
-
-        if let Some((start_s, end_s)) = item.split_once('-') {
-            let start: u16 = start_s
-                .trim()
-                .parse()
-                .map_err(|_| format!("Nieprawidłowy początek zakresu: '{start_s}'"))?;
-            let end: u16 = end_s
-                .trim()
-                .parse()
-                .map_err(|_| format!("Nieprawidłowy koniec zakresu: '{end_s}'"))?;
-
-            if start == 0 || end == 0 {
-                return Err("Numer portu musi być w zakresie 1..=65535".to_string());
-            }
-            if start > end {
-                return Err(format!("Niepoprawny zakres {start}-{end} (start > koniec)"));
-            }
-
-            for p in start..=end {
-                set.insert(p);
-            }
-        } else {
-            let port: u16 = item
-                .parse()
-                .map_err(|_| format!("Nieprawidłowy numer portu: '{item}'"))?;
-            if port == 0 {
-                return Err("Numer portu musi być w zakresie 1..=65535".to_string());
-            }
-            set.insert(port);
-        }
-    }
-
-    Ok(set.into_iter().collect())
-}
-
-fn resolve_ports_list(mode: PortRangeMode, custom_spec: &str) -> Result<Vec<u16>, String> {
-    match mode {
-        PortRangeMode::Fast1024 => Ok((1..=1024).collect()),
-        PortRangeMode::Full65535 => Ok((1..=65535).collect()),
-        PortRangeMode::Custom => parse_custom_ports(custom_spec),
-    }
-}
-
-fn format_ports_summary(mode: PortRangeMode, custom_spec: &str) -> String {
-    match mode {
-        PortRangeMode::Fast1024 => "1..=1024 (1024 portów)".to_string(),
-        PortRangeMode::Full65535 => "1..=65535 (65535 portów)".to_string(),
-        PortRangeMode::Custom => match parse_custom_ports(custom_spec) {
-            Ok(list) => format!("{} portów (własny)", list.len()),
-            Err(_) => "błąd składni".to_string(),
-        },
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConcurrencyPreset {
     Safe800,
@@ -307,12 +236,15 @@ enum ScanEvent {
     ScanFinished,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Clone, Copy)]
 enum AppMode {
     Setup,
     Scanning,
     Finished,
     ReportsBrowser,
+    Inventory,
+    Topology,
+    DiffAudit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,6 +301,192 @@ struct ReportFileItem {
     size_bytes: u64,
 }
 
+// === STRUKTURY RAPORTÓW JSON, INVENTORY I TOPOLOGII ===
+#[derive(Debug, Deserialize, Clone)]
+struct ScanReport {
+    #[serde(default)]
+    active_hosts: Vec<ReportActiveHost>,
+    #[serde(default)]
+    hosts: Vec<ReportHostPorts>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ReportActiveHost {
+    ip: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+    #[serde(default)]
+    vendor: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ReportHostPorts {
+    ip: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    mac: Option<String>,
+    #[serde(default)]
+    vendor: String,
+    #[serde(default)]
+    open_ports: Vec<ReportOpenPort>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct ReportOpenPort {
+    port: u16,
+    #[serde(default)]
+    service: String,
+    #[serde(default)]
+    latency_ms: f64,
+    #[serde(default)]
+    banner: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct InventoryMetadata {
+    #[serde(default)]
+    custom_name: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct InventoryDb {
+    #[serde(default)]
+    assets: BTreeMap<String, InventoryMetadata>,
+}
+
+#[derive(Debug, Clone)]
+struct PortSnapshot {
+    port: u16,
+    service: String,
+    latency_ms: f64,
+    banner: Option<String>,
+    is_open_in_latest: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AssetRecord {
+    key: String,
+    latest_ip: String,
+    all_ips: BTreeSet<String>,
+    mac: Option<String>,
+    hostname: Option<String>,
+    vendor: String,
+    seen_count: usize,
+    first_seen_report: String,
+    last_seen_report: String,
+    online_in_latest: bool,
+    ports: BTreeMap<u16, PortSnapshot>,
+    meta: InventoryMetadata,
+}
+
+impl AssetRecord {
+    fn display_name(&self) -> String {
+        if !self.meta.custom_name.trim().is_empty() {
+            return self.meta.custom_name.trim().to_string();
+        }
+        if let Some(hn) = &self.hostname {
+            if !hn.trim().is_empty() {
+                return hn.trim().to_string();
+            }
+        }
+        self.latest_ip.clone()
+    }
+
+    fn effective_role(&self) -> String {
+        if !self.meta.role.trim().is_empty() {
+            return self.meta.role.trim().to_uppercase();
+        }
+        infer_device_role(self)
+    }
+}
+
+fn infer_device_role(asset: &AssetRecord) -> String {
+    let v = asset.vendor.to_ascii_lowercase();
+    let ports: BTreeSet<u16> = asset.ports.keys().copied().collect();
+
+    if ports.contains(&53) && (ports.contains(&80) || ports.contains(&443)) {
+        return "ROUTER / GATEWAY".to_string();
+    }
+    if v.contains("ubiquiti") || v.contains("mikrotik") || v.contains("tp-link") || v.contains("avm")
+    {
+        return "NET_INFRA".to_string();
+    }
+    if ports.contains(&9100) || ports.contains(&631) || v.contains("brother") || v.contains("epson")
+    {
+        return "PRINTER".to_string();
+    }
+    if ports.contains(&445) || ports.contains(&2049) || v.contains("synology") || v.contains("qnap")
+    {
+        return "NAS / STORAGE".to_string();
+    }
+    if v.contains("espressif") || ports.contains(&1883) {
+        return "IOT_NODE".to_string();
+    }
+    if ports.contains(&22) || ports.contains(&3306) || ports.contains(&5432) || ports.contains(&6379)
+    {
+        return "SERVER / SBC".to_string();
+    }
+    if ports.contains(&3389) || ports.contains(&5900) || v.contains("apple") || v.contains("dell")
+    {
+        return "WORKSTATION".to_string();
+    }
+    "UNCLASSIFIED".to_string()
+}
+
+#[derive(Debug, Clone)]
+struct LoadedReport {
+    filename: String,
+    report: ScanReport,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DiffSummary {
+    latest_name: String,
+    prev_name: Option<String>,
+    new_devices: Vec<String>,
+    missing_devices: Vec<String>,
+    new_ports: Vec<String>,
+    closed_ports: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TopologyGroupBy {
+    Role,
+    Vendor,
+    Subnet24,
+}
+
+impl TopologyGroupBy {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Role => "ROLA SIECIOWA",
+            Self::Vendor => "PRODUCENT (OUI)",
+            Self::Subnet24 => "PODSIEĆ (/24)",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Role => Self::Vendor,
+            Self::Vendor => Self::Subnet24,
+            Self::Subnet24 => Self::Role,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditField {
+    CustomName,
+    Note,
+}
+
 struct App {
     mode: AppMode,
     subnets: Vec<InterfaceSubnet>,
@@ -413,6 +531,21 @@ struct App {
     scan_focus: ScanFocus,
     selected_node_idx: usize,
     filter_by_selected_node: bool,
+
+    // Inventory, Topology & Diff
+    inventory_db: InventoryDb,
+    loaded_reports: Vec<LoadedReport>,
+    assets: Vec<AssetRecord>,
+    diff: DiffSummary,
+    asset_list_state: ListState,
+    only_online_filter: bool,
+    search_query: String,
+    search_mode: bool,
+    topo_group_by: TopologyGroupBy,
+    topo_scroll: usize,
+    diff_scroll: usize,
+    editing: Option<EditField>,
+    edit_buffer: String,
 }
 
 impl App {
@@ -461,7 +594,21 @@ impl App {
             scan_focus: ScanFocus::Nodes,
             selected_node_idx: 0,
             filter_by_selected_node: false,
+            inventory_db: InventoryDb::default(),
+            loaded_reports: Vec::new(),
+            assets: Vec::new(),
+            diff: DiffSummary::default(),
+            asset_list_state: ListState::default(),
+            only_online_filter: false,
+            search_query: String::new(),
+            search_mode: false,
+            topo_group_by: TopologyGroupBy::Role,
+            topo_scroll: 0,
+            diff_scroll: 0,
+            editing: None,
+            edit_buffer: String::new(),
         };
+        app.reload_inventory_data(false);
         app.trigger_oui_load(false);
         app
     }
@@ -475,10 +622,48 @@ impl App {
         }
     }
 
+    fn inventory_db_path(&self) -> PathBuf {
+        self.reports_dir_path().join(INVENTORY_DB_FILE)
+    }
+
+    fn reload_inventory_data(&mut self, update_status: bool) {
+        let dir = self.reports_dir_path();
+        let db_path = self.inventory_db_path();
+        self.inventory_db = load_inventory_db(&db_path);
+        self.loaded_reports = load_all_reports(&dir);
+        self.assets = build_asset_records(&self.loaded_reports, &self.inventory_db);
+        self.diff = compute_diff(&self.loaded_reports);
+
+        let visible_len = self.filtered_asset_indices().len();
+        if visible_len == 0 {
+            self.asset_list_state.select(None);
+        } else {
+            let idx = self
+                .asset_list_state
+                .selected()
+                .unwrap_or(0)
+                .min(visible_len - 1);
+            self.asset_list_state.select(Some(idx));
+        }
+
+        if update_status {
+            self.status_message = Some(format!(
+                "INVENTORY_SYNC // {} raportów, {} urządzeń",
+                self.loaded_reports.len(),
+                self.assets.len()
+            ));
+        }
+    }
+
     fn open_reports_browser(&mut self) {
         self.refresh_report_files();
         self.mode = AppMode::ReportsBrowser;
         self.load_selected_report_preview();
+    }
+
+    fn open_inventory_mode(&mut self, target_mode: AppMode) {
+        self.reload_inventory_data(false);
+        self.mode = target_mode;
     }
 
     fn refresh_report_files(&mut self) {
@@ -495,12 +680,15 @@ impl App {
                     .extension()
                     .and_then(|e| e.to_str())
                     .map(|s| s.to_ascii_lowercase());
-                if matches!(ext.as_deref(), Some("json") | Some("txt")) {
+                if matches!(ext.as_deref(), Some("json") | Some("txt") | Some("md") | Some("csv")) {
                     let name = path
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("report")
                         .to_string();
+                    if name == INVENTORY_DB_FILE {
+                        continue;
+                    }
                     let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     files.push(ReportFileItem {
                         name,
@@ -517,7 +705,7 @@ impl App {
         if self.report_files.is_empty() {
             self.report_list_state.select(None);
             self.report_preview_lines = vec![format!(
-                "Brak zapisanych raportów (.json / .txt) w katalogu: {}",
+                "Brak zapisanych raportów w katalogu: {}",
                 dir.display()
             )];
             self.report_preview_scroll = 0;
@@ -580,9 +768,258 @@ impl App {
                 self.status_message = Some(format!("DELETED // {}", item.path.display()));
                 self.refresh_report_files();
                 self.load_selected_report_preview();
+                self.reload_inventory_data(false);
             }
             Err(err) => {
                 self.status_message = Some(format!("DELETE_ERR // {err}"));
+            }
+        }
+    }
+
+    // === INVENTORY / TOPOLOGY ACTIONS ===
+    fn filtered_asset_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.assets
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                if self.only_online_filter && !a.online_in_latest {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {} {} {} {} {} {}",
+                    a.latest_ip,
+                    a.mac.as_deref().unwrap_or(""),
+                    a.vendor,
+                    a.hostname.as_deref().unwrap_or(""),
+                    a.meta.custom_name,
+                    a.effective_role(),
+                    a.meta.note
+                )
+                .to_ascii_lowercase();
+                hay.contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn selected_asset(&self) -> Option<&AssetRecord> {
+        let indices = self.filtered_asset_indices();
+        let sel = self.asset_list_state.selected()?;
+        let real_idx = *indices.get(sel)?;
+        self.assets.get(real_idx)
+    }
+
+    fn move_asset_selection(&mut self, delta: isize) {
+        let len = self.filtered_asset_indices().len();
+        if len == 0 {
+            self.asset_list_state.select(None);
+            return;
+        }
+        let cur = self.asset_list_state.selected().unwrap_or(0) as isize;
+        let next = (cur + delta).clamp(0, (len as isize) - 1) as usize;
+        self.asset_list_state.select(Some(next));
+    }
+
+    fn start_editing(&mut self, field: EditField) {
+        let Some(asset) = self.selected_asset() else {
+            self.status_message = Some("WARN // Brak zaznaczonego urządzenia".to_string());
+            return;
+        };
+        self.edit_buffer = match field {
+            EditField::CustomName => asset.meta.custom_name.clone(),
+            EditField::Note => asset.meta.note.clone(),
+        };
+        self.editing = Some(field);
+    }
+
+    fn commit_editing(&mut self) {
+        let Some(field) = self.editing.take() else {
+            return;
+        };
+        let Some(asset_key) = self.selected_asset().map(|a| a.key.clone()) else {
+            return;
+        };
+
+        let entry = self.inventory_db.assets.entry(asset_key.clone()).or_default();
+        match field {
+            EditField::CustomName => entry.custom_name = self.edit_buffer.trim().to_string(),
+            EditField::Note => entry.note = self.edit_buffer.trim().to_string(),
+        }
+
+        self.save_inventory_db(&format!("UPDATED // {asset_key}"));
+    }
+
+    fn cycle_selected_role(&mut self) {
+        let Some(asset) = self.selected_asset() else {
+            return;
+        };
+        let key = asset.key.clone();
+        let cur = asset.meta.role.trim().to_uppercase();
+        let pos = ROLE_PRESETS
+            .iter()
+            .position(|&r| r == cur)
+            .unwrap_or(0);
+        let next_role = ROLE_PRESETS[(pos + 1) % ROLE_PRESETS.len()].to_string();
+
+        let entry = self.inventory_db.assets.entry(key.clone()).or_default();
+        entry.role = next_role.clone();
+
+        let label = if next_role.is_empty() {
+            "AUTO".to_string()
+        } else {
+            next_role
+        };
+        self.save_inventory_db(&format!("ROLE_SET // {key} -> {label}"));
+    }
+
+    fn save_inventory_db(&mut self, ok_msg: &str) {
+        let db_path = self.inventory_db_path();
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match serde_json::to_string_pretty(&self.inventory_db) {
+            Ok(json) => match fs::write(&db_path, json) {
+                Ok(_) => {
+                    let prev_sel = self.asset_list_state.selected();
+                    self.assets = build_asset_records(&self.loaded_reports, &self.inventory_db);
+                    self.asset_list_state.select(prev_sel);
+                    self.status_message = Some(ok_msg.to_string());
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("DB_WRITE_ERR // {e}"));
+                }
+            },
+            Err(e) => {
+                self.status_message = Some(format!("DB_SERIALIZE_ERR // {e}"));
+            }
+        }
+    }
+
+    fn export_markdown_inventory(&mut self) {
+        let dir = self.reports_dir_path();
+        let _ = fs::create_dir_all(&dir);
+        let out_path = dir.join("network_inventory.md");
+
+        let mut md = String::new();
+        md.push_str("# NetRunner LAN Inventory & Topology\n\n");
+        md.push_str(&format!(
+            "- **Przeanalizowane raporty:** {}\n",
+            self.loaded_reports.len()
+        ));
+        md.push_str(&format!(
+            "- **Unikalne urządzenia:** {}\n",
+            self.assets.len()
+        ));
+        md.push_str(&format!(
+            "- **Aktywne w ostatnim skanie:** {}\n\n",
+            self.assets.iter().filter(|a| a.online_in_latest).count()
+        ));
+
+        md.push_str("| Status | Nazwa | IP | MAC | Producent | Rola | Otwarte porty | Notatka |\n");
+        md.push_str("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n");
+
+        for a in &self.assets {
+            let status = if a.online_in_latest {
+                "ONLINE"
+            } else {
+                "OFFLINE"
+            };
+            let mac = a.mac.as_deref().unwrap_or("—");
+            let ports_str: Vec<String> = a
+                .ports
+                .values()
+                .filter(|p| p.is_open_in_latest)
+                .map(|p| {
+                    if p.service.is_empty() || p.service == "—" {
+                        p.port.to_string()
+                    } else {
+                        format!("{} ({})", p.port, p.service)
+                    }
+                })
+                .collect();
+            let ports_col = if ports_str.is_empty() {
+                "—".to_string()
+            } else {
+                ports_str.join(", ")
+            };
+            let note = if a.meta.note.is_empty() {
+                "—"
+            } else {
+                a.meta.note.as_str()
+            };
+
+            md.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                status,
+                a.display_name().replace('|', "/"),
+                a.latest_ip,
+                mac,
+                a.vendor.replace('|', "/"),
+                a.effective_role(),
+                ports_col.replace('|', "/"),
+                note.replace('|', "/"),
+            ));
+        }
+
+        match fs::write(&out_path, md) {
+            Ok(_) => {
+                self.status_message = Some(format!("SAVED_INV_MD // {}", out_path.display()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("EXPORT_ERR // {e}"));
+            }
+        }
+    }
+
+    fn export_csv_inventory(&mut self) {
+        let dir = self.reports_dir_path();
+        let _ = fs::create_dir_all(&dir);
+        let out_path = dir.join("network_inventory.csv");
+
+        let mut csv = String::from(
+            "status,name,latest_ip,all_ips,mac,vendor,role,seen_count,open_ports,note\n",
+        );
+
+        for a in &self.assets {
+            let status = if a.online_in_latest {
+                "ONLINE"
+            } else {
+                "OFFLINE"
+            };
+            let all_ips = a.all_ips.iter().cloned().collect::<Vec<_>>().join(";");
+            let mac = a.mac.as_deref().unwrap_or("");
+            let ports: Vec<String> = a
+                .ports
+                .values()
+                .filter(|p| p.is_open_in_latest)
+                .map(|p| format!("{}:{}", p.port, p.service))
+                .collect();
+
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{}\n",
+                csv_escape(status),
+                csv_escape(&a.display_name()),
+                csv_escape(&a.latest_ip),
+                csv_escape(&all_ips),
+                csv_escape(mac),
+                csv_escape(&a.vendor),
+                csv_escape(&a.effective_role()),
+                a.seen_count,
+                csv_escape(&ports.join(";")),
+                csv_escape(&a.meta.note),
+            ));
+        }
+
+        match fs::write(&out_path, csv) {
+            Ok(_) => {
+                self.status_message = Some(format!("SAVED_INV_CSV // {}", out_path.display()));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("EXPORT_ERR // {e}"));
             }
         }
     }
@@ -767,7 +1204,11 @@ impl App {
 
         match fs::write(&path, payload) {
             Ok(_) => {
-                self.status_message = Some(format!("SAVED_JSON // {}", path.display()));
+                self.reload_inventory_data(false);
+                self.status_message = Some(format!(
+                    "SAVED_JSON // {} (Inventory zaktualizowane)",
+                    path.display()
+                ));
             }
             Err(err) => {
                 self.status_message = Some(format!("EXPORT_ERR // {err}"));
@@ -1035,6 +1476,10 @@ impl App {
                     self.scan_elapsed_frozen = Some(self.elapsed());
                     self.mode = AppMode::Finished;
                     self.scan_worker = None;
+                    self.status_message = Some(
+                        "SCAN_DONE // Wciśnij [E] aby zapisać JSON i zaktualizować Inventory"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -1055,6 +1500,14 @@ fn escape_json(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+}
+
+fn csv_escape(val: &str) -> String {
+    if val.contains(',') || val.contains('"') || val.contains('\n') {
+        format!("\"{}\"", val.replace('"', "\"\""))
+    } else {
+        val.to_string()
+    }
 }
 
 #[tokio::main]
@@ -1112,11 +1565,85 @@ async fn run_app(
                     break;
                 }
 
+                // Modal edycji etykiety lub notatki w Inventory
+                if app.editing.is_some() {
+                    match key.code {
+                        KeyCode::Esc => {
+                            app.editing = None;
+                            app.status_message = Some("EDIT_CANCELLED".to_string());
+                        }
+                        KeyCode::Enter => app.commit_editing(),
+                        KeyCode::Backspace => {
+                            app.edit_buffer.pop();
+                        }
+                        KeyCode::Char(c) if !c.is_control() => {
+                            if app.edit_buffer.len() < 80 {
+                                app.edit_buffer.push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Tryb wyszukiwania w Inventory
+                if app.search_mode {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter => {
+                            app.search_mode = false;
+                        }
+                        KeyCode::Backspace => {
+                            app.search_query.pop();
+                            app.move_asset_selection(0);
+                        }
+                        KeyCode::Char(c) if !c.is_control() => {
+                            app.search_query.push(c);
+                            app.move_asset_selection(0);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Globalne skróty F1-F7 przełączające widoki z dowolnego ekranu (poza aktywnym skanem)
+                if app.mode != AppMode::Scanning {
+                    match key.code {
+                        KeyCode::F(1) => {
+                            app.mode = AppMode::Setup;
+                            continue;
+                        }
+                        KeyCode::F(2) | KeyCode::F(3) => {
+                            app.mode = AppMode::Finished;
+                            continue;
+                        }
+                        KeyCode::F(4) => {
+                            app.open_reports_browser();
+                            continue;
+                        }
+                        KeyCode::F(5) => {
+                            app.open_inventory_mode(AppMode::Inventory);
+                            continue;
+                        }
+                        KeyCode::F(6) => {
+                            app.open_inventory_mode(AppMode::Topology);
+                            continue;
+                        }
+                        KeyCode::F(7) => {
+                            app.open_inventory_mode(AppMode::DiffAudit);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+
                 match app.mode {
                     AppMode::Setup => match key.code {
                         KeyCode::Char('q') => break,
                         KeyCode::Char('u') => app.trigger_oui_load(true),
                         KeyCode::Char('l') => app.open_reports_browser(),
+                        KeyCode::Char('i') => app.open_inventory_mode(AppMode::Inventory),
+                        KeyCode::Char('p') => app.open_inventory_mode(AppMode::Topology),
+                        KeyCode::Char('a') => app.open_inventory_mode(AppMode::DiffAudit),
                         KeyCode::Down | KeyCode::Tab => app.active_field = app.active_field.next(),
                         KeyCode::Up | KeyCode::BackTab => {
                             app.active_field = app.active_field.prev()
@@ -1172,6 +1699,9 @@ async fn run_app(
                         KeyCode::Char('e') => app.export_json(),
                         KeyCode::Char('t') => app.export_txt(),
                         KeyCode::Char('l') => app.open_reports_browser(),
+                        KeyCode::Char('i') => app.open_inventory_mode(AppMode::Inventory),
+                        KeyCode::Char('p') => app.open_inventory_mode(AppMode::Topology),
+                        KeyCode::Char('a') => app.open_inventory_mode(AppMode::DiffAudit),
                         KeyCode::Char('r') => {
                             app.mode = AppMode::Setup;
                             app.status_message = None;
@@ -1234,6 +1764,86 @@ async fn run_app(
                         KeyCode::PageUp | KeyCode::Left => {
                             app.report_preview_scroll = app.report_preview_scroll.saturating_sub(10);
                         }
+                        _ => {}
+                    },
+                    AppMode::Inventory => match key.code {
+                        KeyCode::Esc | KeyCode::Char('b') => {
+                            if !app.search_query.is_empty() || app.only_online_filter {
+                                app.search_query.clear();
+                                app.only_online_filter = false;
+                                app.move_asset_selection(0);
+                            } else {
+                                app.mode = AppMode::Setup;
+                            }
+                        }
+                        KeyCode::Char('q') => break,
+                        KeyCode::Tab | KeyCode::Char('p') => {
+                            app.mode = AppMode::Topology;
+                        }
+                        KeyCode::Char('a') => {
+                            app.mode = AppMode::DiffAudit;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => app.move_asset_selection(1),
+                        KeyCode::Up | KeyCode::Char('k') => app.move_asset_selection(-1),
+                        KeyCode::Char('o') => {
+                            app.only_online_filter = !app.only_online_filter;
+                            app.move_asset_selection(0);
+                        }
+                        KeyCode::Char('/') => {
+                            app.search_mode = true;
+                        }
+                        KeyCode::Char('n') => app.start_editing(EditField::CustomName),
+                        KeyCode::Char('m') => app.start_editing(EditField::Note),
+                        KeyCode::Char('r') => app.cycle_selected_role(),
+                        KeyCode::Char('w') => app.export_markdown_inventory(),
+                        KeyCode::Char('v') => app.export_csv_inventory(),
+                        KeyCode::Char('u') => app.reload_inventory_data(true),
+                        _ => {}
+                    },
+                    AppMode::Topology => match key.code {
+                        KeyCode::Esc | KeyCode::Char('b') => {
+                            app.mode = AppMode::Setup;
+                        }
+                        KeyCode::Char('q') => break,
+                        KeyCode::Tab | KeyCode::Char('a') => {
+                            app.mode = AppMode::DiffAudit;
+                        }
+                        KeyCode::Char('i') => {
+                            app.mode = AppMode::Inventory;
+                        }
+                        KeyCode::Char('g') => {
+                            app.topo_group_by = app.topo_group_by.next();
+                            app.topo_scroll = 0;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            app.topo_scroll = app.topo_scroll.saturating_add(1);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.topo_scroll = app.topo_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Char('w') => app.export_markdown_inventory(),
+                        KeyCode::Char('v') => app.export_csv_inventory(),
+                        KeyCode::Char('u') => app.reload_inventory_data(true),
+                        _ => {}
+                    },
+                    AppMode::DiffAudit => match key.code {
+                        KeyCode::Esc | KeyCode::Char('b') => {
+                            app.mode = AppMode::Setup;
+                        }
+                        KeyCode::Char('q') => break,
+                        KeyCode::Tab | KeyCode::Char('i') => {
+                            app.mode = AppMode::Inventory;
+                        }
+                        KeyCode::Char('p') => {
+                            app.mode = AppMode::Topology;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            app.diff_scroll = app.diff_scroll.saturating_add(1);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.diff_scroll = app.diff_scroll.saturating_sub(1);
+                        }
+                        KeyCode::Char('u') => app.reload_inventory_data(true),
                         _ => {}
                     },
                 }
@@ -1316,6 +1926,7 @@ fn handle_setup_char(app: &mut App, c: char) {
         SetupField::ReportsDir => {
             if !c.is_whitespace() && app.reports_dir_str.len() < 128 {
                 app.reports_dir_str.push(c);
+                app.reload_inventory_data(false);
             }
         }
         _ => {}
@@ -1341,6 +1952,7 @@ fn handle_setup_backspace(app: &mut App) {
         }
         SetupField::ReportsDir => {
             app.reports_dir_str.pop();
+            app.reload_inventory_data(false);
         }
         _ => {}
     }
@@ -1363,9 +1975,9 @@ fn cyber_block<'a>(title: &'a str, border_color: Color, border_type: BorderType)
 fn oui_badge_spans(db: &OuiDatabase) -> Vec<Span<'static>> {
     match db.state {
         OuiDbState::Ready => vec![
-            Span::styled(" [OUI_DB: ", Style::default().fg(DIM_VIOLET)),
+            Span::styled(" [OUI: ", Style::default().fg(DIM_VIOLET)),
             Span::styled(
-                format!("ONLINE // {} ({})", db.entries.len(), db.source),
+                format!("{}k", db.entries.len() / 1000),
                 Style::default()
                     .fg(ACID_GREEN)
                     .add_modifier(Modifier::BOLD),
@@ -1373,9 +1985,9 @@ fn oui_badge_spans(db: &OuiDatabase) -> Vec<Span<'static>> {
             Span::styled("] ", Style::default().fg(DIM_VIOLET)),
         ],
         OuiDbState::Loading => vec![
-            Span::styled(" [OUI_DB: ", Style::default().fg(DIM_VIOLET)),
+            Span::styled(" [OUI: ", Style::default().fg(DIM_VIOLET)),
             Span::styled(
-                "SYNCING...",
+                "SYNC",
                 Style::default()
                     .fg(WARN_AMBER)
                     .add_modifier(Modifier::BOLD),
@@ -1383,9 +1995,9 @@ fn oui_badge_spans(db: &OuiDatabase) -> Vec<Span<'static>> {
             Span::styled("] ", Style::default().fg(DIM_VIOLET)),
         ],
         OuiDbState::Missing => vec![
-            Span::styled(" [OUI_DB: ", Style::default().fg(DIM_VIOLET)),
+            Span::styled(" [OUI: ", Style::default().fg(DIM_VIOLET)),
             Span::styled(
-                "OFFLINE / BRAK",
+                "NONE",
                 Style::default()
                     .fg(ERR_RED)
                     .add_modifier(Modifier::BOLD),
@@ -1415,13 +2027,19 @@ fn draw_ui(f: &mut Frame, app: &App) {
         AppMode::Scanning => 1,
         AppMode::Finished => 2,
         AppMode::ReportsBrowser => 3,
+        AppMode::Inventory => 4,
+        AppMode::Topology => 5,
+        AppMode::DiffAudit => 6,
     };
 
     let sys_badge = match app.mode {
-        AppMode::Setup => " [SYS: STANDBY] ",
-        AppMode::Scanning => " [SYS: BREACHING ⚡] ",
-        AppMode::Finished => " [SYS: COMPLETE ✓] ",
-        AppMode::ReportsBrowser => " [SYS: ARCHIVE_VIEW] ",
+        AppMode::Setup => format!(" [NODES:{}] ", app.assets.len()),
+        AppMode::Scanning => " [BREACHING ⚡] ".to_string(),
+        AppMode::Finished => " [COMPLETE ✓] ".to_string(),
+        AppMode::ReportsBrowser => " [ARCHIVE] ".to_string(),
+        AppMode::Inventory => " [INVENTORY] ".to_string(),
+        AppMode::Topology => " [TOPOLOGY] ".to_string(),
+        AppMode::DiffAudit => " [DIFF_AUDIT] ".to_string(),
     };
 
     let mut top_right_spans = oui_badge_spans(&app.oui_db);
@@ -1433,10 +2051,13 @@ fn draw_ui(f: &mut Frame, app: &App) {
     ));
 
     let header = Tabs::new(vec![
-        Line::from(" 01 // CONFIG "),
-        Line::from(" 02 // NET_SCAN "),
-        Line::from(" 03 // DUMP_REPORT "),
-        Line::from(" 04 // REPORTS_LOG "),
+        Line::from(" 01:CFG "),
+        Line::from(" 02:SCAN "),
+        Line::from(" 03:DUMP "),
+        Line::from(" 04:LOGS "),
+        Line::from(" 05:INV "),
+        Line::from(" 06:TOPO "),
+        Line::from(" 07:DIFF "),
     ])
     .block(
         Block::default()
@@ -1445,7 +2066,7 @@ fn draw_ui(f: &mut Frame, app: &App) {
             .border_style(Style::default().fg(NEON_CYAN))
             .style(Style::default().bg(BG_PANEL))
             .title(Span::styled(
-                " ◈ NETRUNNER // ASYNC-SCANNER v2.85 ",
+                " ◈ NETRUNNER // SUITE v3.0 ",
                 Style::default()
                     .fg(CYBER_YELLOW)
                     .add_modifier(Modifier::BOLD),
@@ -1460,28 +2081,57 @@ fn draw_ui(f: &mut Frame, app: &App) {
             .bg(NEON_CYAN)
             .add_modifier(Modifier::BOLD),
     )
-    .divider(Span::styled(" │ ", Style::default().fg(NEON_MAGENTA)));
+    .divider(Span::styled("│", Style::default().fg(NEON_MAGENTA)));
     f.render_widget(header, outer[0]);
 
     match app.mode {
         AppMode::Setup => draw_setup(f, app, outer[1]),
         AppMode::Scanning | AppMode::Finished => draw_scan_view(f, app, outer[1]),
         AppMode::ReportsBrowser => draw_reports_browser(f, app, outer[1]),
+        AppMode::Inventory => draw_inventory_view(f, app, outer[1]),
+        AppMode::Topology => draw_topology_view(f, app, outer[1]),
+        AppMode::DiffAudit => draw_diff_view(f, app, outer[1]),
     }
 
-    let help_text = match app.mode {
-        AppMode::Setup => {
-            " [↑/↓] POLE  │  [←/→] OPCJA  │  [PISZ/BS] EDYCJA  │  [L] RAPORTY  │  [U] OUI  │  [S/ENTER] SKAN  │  [Q] WYJŚCIE"
+    let help_text = if let Some(field) = app.editing {
+        let label = match field {
+            EditField::CustomName => "EDYCJA NAZWY",
+            EditField::Note => "EDYCJA NOTATKI",
+        };
+        format!(
+            " [{label}]: {}_   │  [ENTER] ZAPISZ  │  [ESC] ANULUJ",
+            app.edit_buffer
+        )
+    } else if app.search_mode {
+        format!(
+            " [SZUKAJ]: {}_   │  [ENTER / ESC] ZATWIERDŹ FILTR",
+            app.search_query
+        )
+    } else {
+        match app.mode {
+            AppMode::Setup => {
+                " [↑/↓] POLE │ [←/→] OPCJA │ [I] INVENTORY │ [P] TOPOLOGY │ [A] DIFF │ [L] RAPORTY │ [U] OUI │ [S/ENTER] SKAN │ [Q] WYJŚCIE"
+            }
+            AppMode::Scanning => {
+                " [TAB] FOKUS │ [↑/↓] WYBÓR/PRZEWIŃ │ [F] FILTR HOSTA │ [E] JSON │ [T] TXT │ [ESC/C] STOP"
+            }
+            AppMode::Finished => {
+                " [TAB] FOKUS │ [F] FILTR │ [E] JSON │ [I] INVENTORY │ [P] TOPOLOGY │ [A] DIFF │ [R] REKONFIG │ [Q] WYJŚCIE"
+            }
+            AppMode::ReportsBrowser => {
+                " [↑/↓] PLIK │ [D / DEL] USUŃ │ [←/→] PRZEWIŃ │ [ESC / B / Q] POWRÓT"
+            }
+            AppMode::Inventory => {
+                " [↑/↓] WYBIERZ │ [N] NAZWA │ [R] ROLA │ [M] NOTATKA │ [O] ONLINE │ [/] SZUKAJ │ [W] MD │ [V] CSV │ [TAB] TOPO │ [B] CONFIG"
+            }
+            AppMode::Topology => {
+                " [G] GRUPOWANIE (ROLA / PRODUCENT / PODSIEĆ) │ [↑/↓] PRZEWIŃ │ [W] MD │ [V] CSV │ [TAB] DIFF │ [I] INV │ [B] CONFIG"
+            }
+            AppMode::DiffAudit => {
+                " [↑/↓] PRZEWIŃ DIFF │ [U] PRZEŁADUJ RAPORTY │ [TAB] INVENTORY │ [P] TOPOLOGY │ [B] CONFIG"
+            }
         }
-        AppMode::Scanning => {
-            " [TAB] FOKUS  │  [↑/↓ / J/K] WYBÓR/PRZEWIŃ  │  [F] FILTR HOSTA  │  [E] JSON  │  [T] TXT  │  [ESC/C] STOP"
-        }
-        AppMode::Finished => {
-            " [TAB] FOKUS  │  [↑/↓ / J/K] WYBÓR/PRZEWIŃ  │  [F] FILTR HOSTA  │  [E] JSON  │  [T] TXT  │  [R] REKONFIG  │  [Q] WYJŚCIE"
-        }
-        AppMode::ReportsBrowser => {
-            " [↑/↓ / J/K] PLIK  │  [D / DEL] USUŃ  │  [←/→ / PGUP/PGDN] PRZEWIŃ  │  [ESC / B / Q] POWRÓT"
-        }
+        .to_string()
     };
 
     let footer = Paragraph::new(Span::styled(help_text, Style::default().fg(NEON_CYAN))).block(
@@ -1655,7 +2305,7 @@ fn draw_setup(f: &mut Frame, app: &App, area: Rect) {
             field_value_style(SetupField::TimeoutMs),
         )),
         Line::from(Span::styled(
-            " ◈ REPORTS_DIR // DEDYKOWANY KATALOG RAPORTÓW (edytowalny, [L] przeglądaj):",
+            " ◈ REPORTS_DIR // KATALOG RAPORTÓW I BAZY INVENTORY ([L] logi, [I] inventory):",
             field_label_style(SetupField::ReportsDir),
         )),
         Line::from(Span::styled(
@@ -1674,18 +2324,21 @@ fn draw_setup(f: &mut Frame, app: &App, area: Rect) {
     let oui_line = match app.oui_db.state {
         OuiDbState::Ready => Line::from(vec![
             Span::styled(
-                " ✔ BAZA OUI ZAŁADOWANA: ",
+                " ✔ OUI_DB: ",
                 Style::default().fg(ACID_GREEN).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{} producentów", app.oui_db.entries.len()),
+                format!("{} producentów ({})", app.oui_db.entries.len(), app.oui_db.source),
                 Style::default().fg(CYBER_YELLOW).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("  │  Źródło: {}  │  {}", app.oui_db.source, app.oui_db.detail),
-                Style::default().fg(TEXT_LIGHT),
+                format!(
+                    "  │  INVENTORY: {} urządzeń ({} raportów)",
+                    app.assets.len(),
+                    app.loaded_reports.len()
+                ),
+                Style::default().fg(NEON_CYAN),
             ),
-            Span::styled("  │  [U] odśwież", Style::default().fg(NEON_CYAN)),
         ]),
         OuiDbState::Loading => Line::from(vec![
             Span::styled(
@@ -1700,15 +2353,12 @@ fn draw_setup(f: &mut Frame, app: &App, area: Rect) {
                 Style::default().fg(ERR_RED).add_modifier(Modifier::BOLD),
             ),
             Span::styled(app.oui_db.detail.clone(), Style::default().fg(TEXT_LIGHT)),
-            Span::styled(
-                "  │  Wciśnij [U], aby spróbować pobrać",
-                Style::default().fg(CYBER_YELLOW),
-            ),
+            Span::styled("  │  [U] pobierz", Style::default().fg(CYBER_YELLOW)),
         ]),
     };
 
     let oui_box = Paragraph::new(oui_line).block(cyber_block(
-        " ◈ OUI_DATABASE // STATUS BAZY PRODUCENTÓW MAC ",
+        " ◈ DATABASE_TELEMETRY // BAZA OUI & INVENTORY ",
         if app.oui_db.state == OuiDbState::Ready {
             ACID_GREEN
         } else {
@@ -1719,7 +2369,7 @@ fn draw_setup(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(oui_box, chunks[1]);
 
     let msg = app.status_message.as_deref().unwrap_or(
-        "READY // [S / ENTER] START SKANU  │  [L] PRZEGLĄDAJ ZAPISANE RAPORTY",
+        "READY // [S/ENTER] SKAN │ [I] INVENTORY │ [P] TOPOLOGY │ [A] DIFF │ [L] RAPORTY",
     );
     let info_box = Paragraph::new(Span::styled(
         format!(" ⚡ {msg}"),
@@ -2134,6 +2784,822 @@ fn draw_reports_browser(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(preview_box, panes[1]);
 }
 
+fn draw_inventory_view(f: &mut Frame, app: &App, area: Rect) {
+    let panes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .split(area);
+
+    let indices = app.filtered_asset_indices();
+    let items: Vec<ListItem> = if indices.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "  Brak urządzeń (zapisz raport JSON klawiszem [E] po skanowaniu)",
+            Style::default().fg(DIM_VIOLET),
+        ))]
+    } else {
+        indices
+            .iter()
+            .map(|&idx| {
+                let a = &app.assets[idx];
+                let status_dot = if a.online_in_latest { "●" } else { "○" };
+                let status_color = if a.online_in_latest {
+                    ACID_GREEN
+                } else {
+                    DIM_VIOLET
+                };
+                let mac_txt = a.mac.as_deref().unwrap_or("NO_MAC");
+                let open_cnt = a.ports.values().filter(|p| p.is_open_in_latest).count();
+
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {status_dot} "),
+                            Style::default()
+                                .fg(status_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            a.display_name(),
+                            Style::default()
+                                .fg(CYBER_YELLOW)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  [{}]", a.effective_role()),
+                            Style::default().fg(NEON_MAGENTA),
+                        ),
+                    ]),
+                    Line::from(Span::styled(
+                        format!(
+                            "    IP: {:<15} │ MAC: {} │ {} ({} portów)",
+                            a.latest_ip, mac_txt, a.vendor, open_cnt
+                        ),
+                        Style::default().fg(TEXT_LIGHT),
+                    )),
+                ])
+            })
+            .collect()
+    };
+
+    let mut filter_tags = Vec::new();
+    if app.only_online_filter {
+        filter_tags.push("ONLINE");
+    }
+    if !app.search_query.is_empty() {
+        filter_tags.push("SEARCH");
+    }
+    let filter_suffix = if filter_tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [FILTR: {}]", filter_tags.join("+"))
+    };
+
+    let list_title = format!(" ◈ ASSET_REGISTRY ({}){} ", indices.len(), filter_suffix);
+    let list_widget = List::new(items)
+        .block(cyber_block(&list_title, NEON_CYAN, BorderType::Thick))
+        .highlight_style(
+            Style::default()
+                .bg(BG_HIGHLIGHT)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("»");
+
+    let mut state_clone = app.asset_list_state.clone();
+    f.render_stateful_widget(list_widget, panes[0], &mut state_clone);
+
+    let right_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(11), Constraint::Min(6)])
+        .split(panes[1]);
+
+    if let Some(asset) = app.selected_asset() {
+        let all_ips = asset.all_ips.iter().cloned().collect::<Vec<_>>().join(", ");
+        let mac = asset.mac.as_deref().unwrap_or("BRAK MAC");
+        let hn = asset.hostname.as_deref().unwrap_or("—");
+        let note = if asset.meta.note.is_empty() {
+            "— (wciśnij [M], aby dodać notatkę)"
+        } else {
+            asset.meta.note.as_str()
+        };
+
+        let meta_lines = vec![
+            Line::from(vec![
+                Span::styled(" ◈ NAZWA / ETYKIETA : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(
+                    asset.display_name(),
+                    Style::default()
+                        .fg(CYBER_YELLOW)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" ◈ ROLA SIECIOWA    : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(
+                    asset.effective_role(),
+                    Style::default()
+                        .fg(NEON_MAGENTA)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" ◈ ADRES MAC / OUI  : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(
+                    format!("{mac}  //  {}", asset.vendor),
+                    Style::default().fg(TEXT_LIGHT),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" ◈ HOSTNAME (DNS)   : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(hn, Style::default().fg(TEXT_LIGHT)),
+            ]),
+            Line::from(vec![
+                Span::styled(" ◈ HISTORIA IP      : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(all_ips, Style::default().fg(ACID_GREEN)),
+            ]),
+            Line::from(vec![
+                Span::styled(" ◈ WIDZIANY         : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(
+                    format!(
+                        "{}x  ({} -> {})",
+                        asset.seen_count, asset.first_seen_report, asset.last_seen_report
+                    ),
+                    Style::default().fg(DIM_VIOLET),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(" ◈ NOTATKA          : ", Style::default().fg(NEON_CYAN)),
+                Span::styled(note, Style::default().fg(WARN_AMBER)),
+            ]),
+        ];
+
+        let details_box = Paragraph::new(meta_lines).block(cyber_block(
+            " ◈ NODE_DOSSIER // KARTA URZĄDZENIA ",
+            NEON_CYAN,
+            BorderType::Plain,
+        ));
+        f.render_widget(details_box, right_chunks[0]);
+
+        let port_rows: Vec<Row> = if asset.ports.is_empty() {
+            vec![Row::new(vec![
+                Cell::from("—"),
+                Cell::from("Brak wykrytych otwartych portów"),
+                Cell::from(""),
+                Cell::from(""),
+            ])]
+        } else {
+            asset
+                .ports
+                .values()
+                .map(|p| {
+                    let state_lbl = if p.is_open_in_latest {
+                        "OPEN"
+                    } else {
+                        "HIST"
+                    };
+                    let state_style = if p.is_open_in_latest {
+                        Style::default()
+                            .fg(ACID_GREEN)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(DIM_VIOLET)
+                    };
+                    let banner = p.banner.as_deref().unwrap_or("—");
+
+                    Row::new(vec![
+                        Cell::from(format!("{}", p.port)).style(
+                            Style::default()
+                                .fg(CYBER_YELLOW)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Cell::from(state_lbl).style(state_style),
+                        Cell::from(p.service.clone()).style(Style::default().fg(NEON_CYAN)),
+                        Cell::from(format!("{:.1}ms │ {}", p.latency_ms, banner))
+                            .style(Style::default().fg(TEXT_LIGHT)),
+                    ])
+                })
+                .collect()
+        };
+
+        let ports_table = Table::new(
+            port_rows,
+            [
+                Constraint::Length(8),
+                Constraint::Length(8),
+                Constraint::Length(18),
+                Constraint::Min(14),
+            ],
+        )
+        .header(
+            Row::new(vec!["PORT", "STAN", "USŁUGA", "RTT / BANNER"]).style(
+                Style::default()
+                    .fg(NEON_MAGENTA)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .block(cyber_block(
+            " ◈ PORT_HISTORY // USŁUGI URZĄDZENIA ",
+            NEON_MAGENTA,
+            BorderType::Double,
+        ));
+        f.render_widget(ports_table, right_chunks[1]);
+    } else {
+        let empty = Paragraph::new("Wybierz urządzenie z listy po lewej stronie.")
+            .block(cyber_block(" ◈ NODE_DOSSIER ", NEON_CYAN, BorderType::Plain));
+        f.render_widget(empty, panes[1]);
+    }
+}
+
+fn draw_topology_view(f: &mut Frame, app: &App, area: Rect) {
+    let mut groups: BTreeMap<String, Vec<&AssetRecord>> = BTreeMap::new();
+
+    for asset in &app.assets {
+        let group_key = match app.topo_group_by {
+            TopologyGroupBy::Role => asset.effective_role(),
+            TopologyGroupBy::Vendor => asset.vendor.clone(),
+            TopologyGroupBy::Subnet24 => {
+                let octets: Vec<&str> = asset.latest_ip.split('.').collect();
+                if octets.len() == 4 {
+                    format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2])
+                } else {
+                    "INNE".to_string()
+                }
+            }
+        };
+        groups.entry(group_key).or_default().push(asset);
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(
+            " ◈ NETRUNNER_TOPOLOGY_MAP  ",
+            Style::default()
+                .fg(CYBER_YELLOW)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "// GRUPOWANIE: {}  (wciśnij [G], aby zmienić)",
+                app.topo_group_by.label()
+            ),
+            Style::default().fg(NEON_CYAN),
+        ),
+    ]));
+    lines.push(Line::from(""));
+
+    if groups.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "   Brak danych topologii — zapisz raport JSON klawiszem [E] po skanowaniu.",
+            Style::default().fg(DIM_VIOLET),
+        )));
+    } else {
+        for (group_name, members) in groups {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" ╔══ ◈ {group_name} "),
+                    Style::default()
+                        .fg(NEON_MAGENTA)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{} urządzeń]", members.len()),
+                    Style::default().fg(CYBER_YELLOW),
+                ),
+            ]));
+
+            for (idx, m) in members.iter().enumerate() {
+                let branch = if idx + 1 == members.len() {
+                    " ╚══"
+                } else {
+                    " ╠══"
+                };
+                let status_tag = if m.online_in_latest {
+                    Span::styled(
+                        "[ONLINE]",
+                        Style::default()
+                            .fg(ACID_GREEN)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled("[OFFLINE]", Style::default().fg(DIM_VIOLET))
+                };
+
+                let open_ports: Vec<String> = m
+                    .ports
+                    .values()
+                    .filter(|p| p.is_open_in_latest)
+                    .map(|p| format!("{}/{}", p.port, p.service))
+                    .collect();
+                let ports_summary = if open_ports.is_empty() {
+                    "brak otwartych portów".to_string()
+                } else {
+                    open_ports.join(", ")
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{branch} "), Style::default().fg(NEON_CYAN)),
+                    status_tag,
+                    Span::styled(
+                        format!(" {:<15} ", m.latest_ip),
+                        Style::default()
+                            .fg(CYBER_YELLOW)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{} ", m.display_name()),
+                        Style::default()
+                            .fg(TEXT_LIGHT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("({}) ", m.mac.as_deref().unwrap_or("NO_MAC")),
+                        Style::default().fg(DIM_VIOLET),
+                    ),
+                    Span::styled(
+                        format!("──▶ {ports_summary}"),
+                        Style::default().fg(NEON_CYAN),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(""));
+        }
+    }
+
+    let max_scroll = lines.len().saturating_sub(1);
+    let scroll = app.topo_scroll.min(max_scroll);
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
+
+    let title = format!(" ◈ TOPOLOGY_TREE // {} ", app.topo_group_by.label());
+    let box_widget =
+        Paragraph::new(visible).block(cyber_block(&title, NEON_CYAN, BorderType::Double));
+    f.render_widget(box_widget, area);
+}
+
+fn draw_diff_view(f: &mut Frame, app: &App, area: Rect) {
+    let mut lines: Vec<Line> = Vec::new();
+
+    if app.loaded_reports.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " Brak raportów JSON do porównania.",
+            Style::default().fg(DIM_VIOLET),
+        )));
+    } else {
+        let prev_label = app
+            .diff
+            .prev_name
+            .as_deref()
+            .unwrap_or("(brak wcześniejszego skanu — baseline)");
+        lines.push(Line::from(vec![
+            Span::styled(" ◈ NAJNOWSZY SKAN : ", Style::default().fg(NEON_CYAN)),
+            Span::styled(
+                app.diff.latest_name.clone(),
+                Style::default()
+                    .fg(CYBER_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" ◈ POPRZEDNI SKAN : ", Style::default().fg(NEON_CYAN)),
+            Span::styled(prev_label, Style::default().fg(TEXT_LIGHT)),
+        ]));
+        lines.push(Line::from(""));
+
+        lines.push(Line::from(Span::styled(
+            format!(" [+] NOWE URZĄDZENIA ({}):", app.diff.new_devices.len()),
+            Style::default()
+                .fg(ACID_GREEN)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if app.diff.new_devices.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "     (brak zmian)",
+                Style::default().fg(DIM_VIOLET),
+            )));
+        } else {
+            for item in &app.diff.new_devices {
+                lines.push(Line::from(Span::styled(
+                    format!("     + {item}"),
+                    Style::default().fg(ACID_GREEN),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+
+        lines.push(Line::from(Span::styled(
+            format!(
+                " [-] URZĄDZENIA OFFLINE / ZNIKNĘŁY ({}):",
+                app.diff.missing_devices.len()
+            ),
+            Style::default()
+                .fg(ERR_RED)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if app.diff.missing_devices.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "     (brak zmian)",
+                Style::default().fg(DIM_VIOLET),
+            )));
+        } else {
+            for item in &app.diff.missing_devices {
+                lines.push(Line::from(Span::styled(
+                    format!("     - {item}"),
+                    Style::default().fg(ERR_RED),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+
+        lines.push(Line::from(Span::styled(
+            format!(" [+] NOWO OTWARTE PORTY ({}):", app.diff.new_ports.len()),
+            Style::default()
+                .fg(CYBER_YELLOW)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if app.diff.new_ports.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "     (brak nowych otwartych portów)",
+                Style::default().fg(DIM_VIOLET),
+            )));
+        } else {
+            for item in &app.diff.new_ports {
+                lines.push(Line::from(Span::styled(
+                    format!("     + {item}"),
+                    Style::default().fg(CYBER_YELLOW),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+
+        lines.push(Line::from(Span::styled(
+            format!(" [-] ZAMKNIĘTE PORTY ({}):", app.diff.closed_ports.len()),
+            Style::default()
+                .fg(WARN_AMBER)
+                .add_modifier(Modifier::BOLD),
+        )));
+        if app.diff.closed_ports.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "     (brak zamkniętych portów)",
+                Style::default().fg(DIM_VIOLET),
+            )));
+        } else {
+            for item in &app.diff.closed_ports {
+                lines.push(Line::from(Span::styled(
+                    format!("     - {item}"),
+                    Style::default().fg(WARN_AMBER),
+                )));
+            }
+        }
+    }
+
+    let max_scroll = lines.len().saturating_sub(1);
+    let scroll = app.diff_scroll.min(max_scroll);
+    let visible: Vec<Line> = lines.into_iter().skip(scroll).collect();
+
+    let box_widget = Paragraph::new(visible).block(cyber_block(
+        " ◈ DELTA_AUDIT // PORÓWNANIE SKANÓW ",
+        NEON_MAGENTA,
+        BorderType::Double,
+    ));
+    f.render_widget(box_widget, area);
+}
+
+// === FUNKCJE POMOCNICZE INVENTORY & DIFF ===
+fn load_inventory_db(path: &Path) -> InventoryDb {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<InventoryDb>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn load_all_reports(dir: &Path) -> Vec<LoadedReport> {
+    let mut files = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return files;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".json") || name == INVENTORY_DB_FILE {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(report) = serde_json::from_str::<ScanReport>(&content) {
+                files.push(LoadedReport {
+                    filename: name.to_string(),
+                    report,
+                });
+            }
+        }
+    }
+
+    files.sort_by(|a, b| a.filename.cmp(&b.filename));
+    files
+}
+
+fn normalize_device_key(mac: Option<&str>, ip: &str) -> String {
+    if let Some(m) = mac {
+        let trimmed = m.trim().to_uppercase();
+        if !trimmed.is_empty() && trimmed != "NO_MAC" && trimmed != "NULL" {
+            return format!("MAC:{trimmed}");
+        }
+    }
+    format!("IP:{ip}")
+}
+
+fn build_asset_records(reports: &[LoadedReport], db: &InventoryDb) -> Vec<AssetRecord> {
+    let mut map: HashMap<String, AssetRecord> = HashMap::new();
+    let latest_filename = reports.last().map(|r| r.filename.as_str());
+
+    for lr in reports {
+        let is_latest = Some(lr.filename.as_str()) == latest_filename;
+
+        let mut ports_by_ip: HashMap<String, &ReportHostPorts> = HashMap::new();
+        for hp in &lr.report.hosts {
+            ports_by_ip.insert(hp.ip.clone(), hp);
+        }
+
+        let mut seen_ips_in_report = BTreeSet::new();
+        let mut host_entries: Vec<(String, Option<String>, Option<String>, String)> = Vec::new();
+
+        for ah in &lr.report.active_hosts {
+            seen_ips_in_report.insert(ah.ip.clone());
+            host_entries.push((
+                ah.ip.clone(),
+                ah.hostname.clone(),
+                ah.mac.clone(),
+                ah.vendor.clone(),
+            ));
+        }
+
+        for hp in &lr.report.hosts {
+            if !seen_ips_in_report.contains(&hp.ip) {
+                host_entries.push((
+                    hp.ip.clone(),
+                    hp.hostname.clone(),
+                    hp.mac.clone(),
+                    hp.vendor.clone(),
+                ));
+            }
+        }
+
+        for (ip, hostname, mac, vendor) in host_entries {
+            let key = normalize_device_key(mac.as_deref(), &ip);
+            let record = map.entry(key.clone()).or_insert_with(|| AssetRecord {
+                key: key.clone(),
+                latest_ip: ip.clone(),
+                all_ips: BTreeSet::new(),
+                mac: mac.clone(),
+                hostname: hostname.clone(),
+                vendor: if vendor.is_empty() {
+                    "Unknown".to_string()
+                } else {
+                    vendor.clone()
+                },
+                seen_count: 0,
+                first_seen_report: lr.filename.clone(),
+                last_seen_report: lr.filename.clone(),
+                online_in_latest: false,
+                ports: BTreeMap::new(),
+                meta: db.assets.get(&key).cloned().unwrap_or_default(),
+            });
+
+            record.latest_ip = ip.clone();
+            record.all_ips.insert(ip.clone());
+            record.seen_count += 1;
+            record.last_seen_report = lr.filename.clone();
+            if is_latest {
+                record.online_in_latest = true;
+            }
+            if let Some(m) = mac {
+                if !m.trim().is_empty() {
+                    record.mac = Some(m);
+                }
+            }
+            if let Some(hn) = hostname {
+                if !hn.trim().is_empty() {
+                    record.hostname = Some(hn);
+                }
+            }
+            if !vendor.is_empty() && vendor != "NO_MAC" && vendor != "NO_OUI_DB" {
+                record.vendor = vendor;
+            }
+
+            if is_latest {
+                for p in record.ports.values_mut() {
+                    p.is_open_in_latest = false;
+                }
+            }
+
+            if let Some(hp) = ports_by_ip.get(&ip) {
+                for op in &hp.open_ports {
+                    record.ports.insert(
+                        op.port,
+                        PortSnapshot {
+                            port: op.port,
+                            service: op.service.clone(),
+                            latency_ms: op.latency_ms,
+                            banner: op.banner.clone(),
+                            is_open_in_latest: is_latest,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<AssetRecord> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        b.online_in_latest
+            .cmp(&a.online_in_latest)
+            .then_with(|| a.latest_ip.cmp(&b.latest_ip))
+    });
+    list
+}
+
+fn compute_diff(reports: &[LoadedReport]) -> DiffSummary {
+    let Some(latest) = reports.last() else {
+        return DiffSummary::default();
+    };
+
+    let prev = if reports.len() >= 2 {
+        Some(&reports[reports.len() - 2])
+    } else {
+        None
+    };
+
+    let extract_devices = |r: &ScanReport| -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        for h in &r.active_hosts {
+            let key = normalize_device_key(h.mac.as_deref(), &h.ip);
+            let label = format!(
+                "{} ({}) [{}]",
+                h.ip,
+                h.mac.as_deref().unwrap_or("NO_MAC"),
+                h.vendor
+            );
+            map.insert(key, label);
+        }
+        map
+    };
+
+    let extract_ports = |r: &ScanReport| -> BTreeMap<(String, u16), String> {
+        let mut map = BTreeMap::new();
+        for h in &r.hosts {
+            let dev_key = normalize_device_key(h.mac.as_deref(), &h.ip);
+            for p in &h.open_ports {
+                let label = format!("{} -> port {} ({})", h.ip, p.port, p.service);
+                map.insert((dev_key.clone(), p.port), label);
+            }
+        }
+        map
+    };
+
+    let latest_devs = extract_devices(&latest.report);
+    let latest_ports = extract_ports(&latest.report);
+
+    let Some(prev_rep) = prev else {
+        return DiffSummary {
+            latest_name: latest.filename.clone(),
+            prev_name: None,
+            new_devices: latest_devs.into_values().collect(),
+            missing_devices: Vec::new(),
+            new_ports: latest_ports.into_values().collect(),
+            closed_ports: Vec::new(),
+        };
+    };
+
+    let prev_devs = extract_devices(&prev_rep.report);
+    let prev_ports = extract_ports(&prev_rep.report);
+
+    let new_devices = latest_devs
+        .iter()
+        .filter(|(k, _)| !prev_devs.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    let missing_devices = prev_devs
+        .iter()
+        .filter(|(k, _)| !latest_devs.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    let new_ports = latest_ports
+        .iter()
+        .filter(|(k, _)| !prev_ports.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    let closed_ports = prev_ports
+        .iter()
+        .filter(|(k, _)| !latest_ports.contains_key(*k))
+        .map(|(_, v)| v.clone())
+        .collect();
+
+    DiffSummary {
+        latest_name: latest.filename.clone(),
+        prev_name: Some(prev_rep.filename.clone()),
+        new_devices,
+        missing_devices,
+        new_ports,
+        closed_ports,
+    }
+}
+
+// === PARSERY CELÓW I PORTÓW ===
+fn parse_target_ips(spec: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Lista adresów IP jest pusta (np. 192.168.1.1,192.168.1.25)".to_string());
+    }
+
+    let mut set: BTreeSet<Ipv4Addr> = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let ip_str = part.trim();
+        if ip_str.is_empty() {
+            return Err("Niepoprawny przecinek na liście IP".to_string());
+        }
+        let ip: Ipv4Addr = ip_str
+            .parse()
+            .map_err(|_| format!("Niepoprawny adres IPv4: '{ip_str}'"))?;
+        set.insert(ip);
+    }
+
+    Ok(set.into_iter().collect())
+}
+
+fn parse_custom_ports(spec: &str) -> Result<Vec<u16>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Własny zakres portów jest pusty (np. 22,80,443,8000-8080)".to_string());
+    }
+
+    let mut set: BTreeSet<u16> = BTreeSet::new();
+
+    for token in trimmed.split(',') {
+        let item = token.trim();
+        if item.is_empty() {
+            return Err("Niepoprawny przecinek w liście portów".to_string());
+        }
+
+        if let Some((start_s, end_s)) = item.split_once('-') {
+            let start: u16 = start_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("Nieprawidłowy początek zakresu: '{start_s}'"))?;
+            let end: u16 = end_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("Nieprawidłowy koniec zakresu: '{end_s}'"))?;
+
+            if start == 0 || end == 0 {
+                return Err("Numer portu musi być w zakresie 1..=65535".to_string());
+            }
+            if start > end {
+                return Err(format!("Niepoprawny zakres {start}-{end} (start > koniec)"));
+            }
+
+            for p in start..=end {
+                set.insert(p);
+            }
+        } else {
+            let port: u16 = item
+                .parse()
+                .map_err(|_| format!("Nieprawidłowy numer portu: '{item}'"))?;
+            if port == 0 {
+                return Err("Numer portu musi być w zakresie 1..=65535".to_string());
+            }
+            set.insert(port);
+        }
+    }
+
+    Ok(set.into_iter().collect())
+}
+
+fn resolve_ports_list(mode: PortRangeMode, custom_spec: &str) -> Result<Vec<u16>, String> {
+    match mode {
+        PortRangeMode::Fast1024 => Ok((1..=1024).collect()),
+        PortRangeMode::Full65535 => Ok((1..=65535).collect()),
+        PortRangeMode::Custom => parse_custom_ports(custom_spec),
+    }
+}
+
+fn format_ports_summary(mode: PortRangeMode, custom_spec: &str) -> String {
+    match mode {
+        PortRangeMode::Fast1024 => "1..=1024 (1024 portów)".to_string(),
+        PortRangeMode::Full65535 => "1..=65535 (65535 portów)".to_string(),
+        PortRangeMode::Custom => match parse_custom_ports(custom_spec) {
+            Ok(list) => format!("{} portów (własny)", list.len()),
+            Err(_) => "błąd składni".to_string(),
+        },
+    }
+}
+
+// === BAZA OUI (POBIERANIE + CACHE) ===
 fn oui_cache_paths() -> Vec<PathBuf> {
     let mut paths = vec![PathBuf::from("oui_cache.txt")];
     if let Ok(home) = env::var("HOME") {
@@ -2227,7 +3693,7 @@ fn parse_oui_text(content: &str) -> HashMap<String, String> {
 async fn download_text_from_url(url: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
-        .user_agent("async-scanner-tui/0.2")
+        .user_agent("async-scanner-tui/0.3")
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -2307,6 +3773,7 @@ async fn load_or_download_oui_db(force_download: bool) -> OuiDatabase {
     OuiDatabase::missing("pusta odpowiedź źródła OUI")
 }
 
+// === SKANOWANIE SIECIOWE ===
 async fn detect_lan_subnets() -> Vec<InterfaceSubnet> {
     let output = match Command::new("ip")
         .args(["-4", "-o", "addr", "show", "scope", "global"])
