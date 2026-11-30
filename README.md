@@ -1,29 +1,55 @@
-# netrunner-async-scanner
+# ◈ NETRUNNER // ASYNC-SCANNER v2.85
 
-Asynchroniczny skaner sieci LAN napisany w **Rust** (`tokio`, `ratatui`, `crossterm`) z interfejsem tekstowym (TUI) w stylistyce **Cyberpunk / Netrunner HUD**[cite: 1].
+```text
+  _   _ _____ _____ ____  _   _ _   _ _   _ _____ ____  
+ | \ | | ____|_   _|  _ \| | | | \ | | \ | | ____|  _ \ 
+ |  \| |  _|   | | | |_) | | | |  \| |  \| |  _| | |_) |
+ | |\  | |___  | | |  _ <| |_| | |\  | |\  | |___|  _ < 
+ |_| \_|_____| |_| |_| \_\\___/|_| \_|_| \_|_____|_| \_\
+             // ASYNC LAN RECON & PORT PROBER //
+```
 
-## Funkcje
+> **[SYS_STATUS: ONLINE]** Asynchroniczny skaner sieci lokalnej napisany w **Rust** (`tokio`, `ratatui`, `crossterm`, `reqwest`) z interfejsem tekstowym (TUI) inspirowanym **Cyberpunk / Netrunner HUD**. Zaprojektowany do błyskawicznego rozpoznania węzłów w sieci LAN, identyfikacji sprzętu oraz analizy otwartych portów TCP w czasie rzeczywistym.
 
-* **Automatyczne wykrywanie podsieci IPv4** na aktywnych interfejsach sieciowych (`ip -4 -o addr show scope global`)[cite: 2].
-* **Równoległe odkrywanie hostów** za pomocą `ping` z kontrolą współbieżności przez `tokio::sync::Semaphore`[cite: 2].
-* **Szybkie skanowanie portów TCP** (`1–1024` lub `1–65535`) z konfigurowalnym limitem `MAX_CONCURRENT`, timeoutem w `ms` oraz pomiarem latencji[cite: 2].
-* **Czytelny widok wyników** pogrupowany po adresie IP hosta i posortowany rosnąco według numeru portu, z rozpoznawaniem popularnych usług (m.in. SSH, HTTP/HTTPS, SMB, RDP, bazy danych).
-* **Telemetria na żywo** (pasek postępu, liczba przeskanowanych portów, czas trwania, średnia prędkość w `portów/s`) oraz możliwość przerwania skanowania w dowolnym momencie.
-* **Eksport raportów** bezpośrednio z poziomu TUI do plików **JSON** (`e`) oraz **TXT** (`t`) ze znacznikiem czasu.
+---
 
-## Wymagania
+## ⚡ MODUŁY SYSTEMOWE (FUNKCJE)
 
-* **Rust** (edycja `2021`, `cargo`)[cite: 1]
-* Narzędzia systemowe w Linuxie: `ip` (z pakietu `iproute2`) oraz `ping` (`iputils`)[cite: 2]
-* Przy wyższych wartościach `MAX_CONCURRENT` (np. `2000` lub `4000`) zalecane podniesienie limitu deskryptorów plików:
+* **`[AUTO_NET_DETECT]`** — Automatyczne wykrywanie aktywnych podsieci IPv4 na interfejsach sieciowych (`ip -4 -o addr show scope global`).
+* **`[DUAL_TARGET_ENGINE]`** — Skanowanie całej podsieci LAN (`LAN_SUBNET`) lub precyzyjne uderzenie w wybrane adresy IP (`TARGET_IPS`, np. `192.168.1.1,192.168.1.50`).
+* **`[HOST_RECON & mDNS]`** — Równoległe wykrywanie aktywnych hostów (`ping` sterowany przez `tokio::sync::Semaphore`) wraz z rozwiązywaniem nazw hostów (`avahi-resolve-address` / reverse DNS).
+* **`[LIVE_OUI_DATABASE]`** — Pobieranie oraz lokalne cache'owanie bazy producentów kart sieciowych OUI (źródła: GitHub/Nmap, IEEE, lokalne pliki systemowe) z podglądem statusu bazy bezpośrednio w HUD i możliwością odświeżenia na żądanie (`[U]`). Wyświetla adres **MAC** oraz **producenta** każdego węzła.
+* **`[CUSTOM_PORT_SPECTRUM]`** — Trzy tryby skanowania portów TCP:
+  * `FAST_SWEEP` (`1–1024`)
+  * `FULL_MATRIX` (`1–65535`)
+  * `CUSTOM_LIST` (np. `22,80,443,8000-8080`)
+* **`[BANNER_GRABBING]`** — Lekki odczyt banerów powitalnych TCP oraz nagłówków `Server:` HTTP dla wykrytych otwartych portów, połączony z identyfikacją popularnych usług i pomiarem latencji (`PING_RTT`).
+* **`[INTERACTIVE_HUD]`** — Przełączanie fokusu klawiszem `Tab` między listą wykrytych hostów (`LIVE_NODES`) a pogrupowaną tabelą portów (`EXPOSED_PORTS`), z natychmiastowym filtrowaniem po wybranym hoście (`[F]` / `Enter`).
+* **`[ARCHIVE_&_EXPORT]`** — Zapis raportów do dedykowanego katalogu (`./reports/` lub własna ścieżka) w formatach **JSON** (`[E]`) i **TXT** (`[T]`) oraz wbudowana przeglądarka raportów (`04 // REPORTS_LOG`) z podglądem treści i usuwaniem plików (`[D]` / `Delete`).
+
+---
+
+## 🛠️ WYMAGANIA SPRZĘTOWE I SYSTEMOWE
+
+* **Rust** (edycja `2021`, `cargo`)
+* **Linux** z pakietami:
+  * `iproute2` (`ip`) — wykrywanie podsieci oraz odczyt tablicy sąsiadów ARP/MAC
+  * `iputils` (`ping`) — odkrywanie aktywnych węzłów
+  * *opcjonalnie:* `avahi-utils` (`avahi-resolve-address`) do rozwiązywania nazw `.local` (mDNS)
+* Przy wysokich wartościach współbieżności (`MAX_CONCURRENT = 2000` lub `4000`) zalecane jest podniesienie limitu otwartych deskryptorów plików w powłoce:
   ```bash
   ulimit -n 65535
   ```
 
-## Budowanie i uruchomienie
+---
+
+## 🚀 KOMPILACJA I URUCHOMIENIE
 
 ```bash
+# Budowanie zoptymalizowanej wersji release
 cargo build --release
+
+# Uruchomienie skanera
 ./target/release/async-scanner
 ```
 
@@ -33,19 +59,37 @@ Lub bezpośrednio przez Cargo:
 cargo run --release
 ```
 
-## Sterowanie w TUI
+---
 
-### Ekran konfiguracji (`01 // CONFIG`)
-* `↑` / `↓` lub `Tab` / `Shift+Tab` — wybór pola konfiguracyjnego
-* `←` / `→` — zmiana opcji (podsieć, zakres portów, presety równoległości)
-* `0–9` / `Backspace` — edycja własnego `MAX_CONCURRENT` oraz timeoutu w `ms`
-* `s` lub `Enter` — uruchomienie skanowania
-* `q` — wyjście z programu
+## 🎮 STEROWANIE NEURALNYM INTERFEJSEM (TUI)
 
-### Ekran skanowania i podsumowania (`02 // NET_SCAN` / `03 // DUMP_REPORT`)
-* `↑` / `↓` lub `j` / `k` — przewijanie tabeli otwartych portów
-* `e` — eksport wyników do pliku `scan_report_<timestamp>.json`
-* `t` — eksport wyników do pliku `scan_report_<timestamp>.txt`
-* `Esc` lub `c` — przerwanie trwającego skanowania
-* `r` lub `Enter` (po zakończeniu) — powrót do ekranu konfiguracji
-* `q` lub `Esc` (po zakończeniu) — wyjście z programu
+### `01 // CONFIG` — Konfiguracja decku
+| Klawisz | Akcja |
+| :--- | :--- |
+| `↑` / `↓` lub `Tab` | Wybór aktywnego pola konfiguracyjnego |
+| `←` / `→` | Zmiana trybu celu, podsieci, trybu portów lub presetu `MAX_CONCURRENT` |
+| `0–9` / tekst / `Backspace` | Edycja listy IP, własnych portów, równoległości, timeoutu (`ms`) lub katalogu raportów |
+| `U` | Pobranie / wymuszenie aktualizacji bazy producentów MAC (OUI) z sieci |
+| `L` | Otwarcie przeglądarki zapisanych raportów (`04 // REPORTS_LOG`) |
+| `S` lub `Enter` | Rozpoczęcie skanowania sieci |
+| `Q` | Wyjście z programu |
+
+### `02 // NET_SCAN` & `03 // DUMP_REPORT` — Skanowanie i wyniki na żywo
+| Klawisz | Akcja |
+| :--- | :--- |
+| `Tab` | Przełączenie fokusu między panelem `LIVE_NODES` a tabelą `EXPOSED_PORTS` |
+| `↑` / `↓` lub `J` / `K` | Wybór hosta na liście węzłów lub przewijanie tabeli otwartych portów |
+| `F` *(lub `Enter` na hoście)* | Włączenie / wyłączenie filtrowania portów tylko dla zaznaczonego hosta |
+| `E` | Eksport aktualnych wyników do pliku `.json` w katalogu raportów |
+| `T` | Eksport aktualnych wyników do pliku `.txt` w katalogu raportów |
+| `Esc` lub `C` | Przerwanie trwającego skanowania |
+| `R` *(po zakończeniu)* | Powrót do ekranu konfiguracji |
+| `Q` *(po zakończeniu)* | Wyjście z programu |
+
+### `04 // REPORTS_LOG` — Archiwum raportów
+| Klawisz | Akcja |
+| :--- | :--- |
+| `↑` / `↓` lub `J` / `K` | Wybór pliku raportu z listy |
+| `←` / `→` lub `PgUp` / `PgDn` | Przewijanie podglądu zawartości raportu |
+| `D` lub `Delete` | Usunięcie zaznaczonego pliku raportu z dysku |
+| `Esc`, `B` lub `Q` | Powrót do ekranu konfiguracji |
