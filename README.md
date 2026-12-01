@@ -96,7 +96,7 @@ Masz już rustup? Wystarczy `rustup update stable`.
 ### 3. Budowanie i instalacja
 
 ```bash
-git clone <adres-repozytorium> async-scanner
+git clone "https://github.com/procrastinating-pro/netrunner-async-scanner.git" async-scanner
 cd async-scanner
 
 # Oba programy (TUI + GUI) do ~/.cargo/bin
