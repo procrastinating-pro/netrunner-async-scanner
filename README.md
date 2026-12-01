@@ -1,121 +1,418 @@
-# ◈ NETRUNNER // SUITE v3.0 (`async-scanner`)
+# ◈ NETRUNNER // SUITE v3.1 (`async-scanner`)
 
 ```
-  _   _ _____ _____ ____  _   _ _   _ _   _ _____ ____  
- | \ | | ____|_   _|  _ \| | | | \ | | \ | | ____|  _ \ 
+  _   _ _____ _____ ____  _   _ _   _ _   _ _____ ____
+ | \ | | ____|_   _|  _ \| | | | \ | | \ | | ____|  _ \
  |  \| |  _|   | | | |_) | | | |  \| |  \| |  _| | |_) |
- | |\  | |___  | | |  _ <| |_| | |\  | |\  | |___|  _ < 
+ | |\  | |___  | | |  _ <| |_| | |\  | |\  | |___|  _ <
  |_| \_|_____| |_| |_| \_\\___/|_| \_|_| \_|_____|_| \_\
         // ASYNC LAN RECON, INVENTORY & TOPOLOGY //
 ```
 
-> *„W sieci nie ma duchów — są tylko otwarte porty, niezabezpieczone demony i ślady w tablicy ARP.”*
+Asynchroniczny skaner sieci lokalnej napisany w **Rust**: wykrywa urządzenia w LAN, skanuje porty TCP, rozpoznaje producentów (MAC/OUI) i usługi, ostrzega przed ryzykownymi usługami, prowadzi ewidencję urządzeń, rysuje mapę sieci i porównuje skany w czasie.
 
-Asynchroniczny skaner sieci lokalnej, silnik inwentaryzacji urządzeń oraz analizator topologii napisany w **Rust** (`tokio` + `ratatui` + `crossterm` + `serde`), zamknięty w interfejsie terminalowym **Cyberpunk / Netrunner HUD**.
+Dwa interfejsy, jeden silnik i wspólne raporty:
 
----
+| Program | Interfejs | Kiedy używać |
+| :--- | :--- | :--- |
+| `async-scanner` | terminal (TUI, `ratatui`) | serwer, SSH, szybki skan |
+| `netrunner-gui` | okno (GUI, `egui`) | mapa sieci, porównania, weryfikacja usług |
 
-## ⚡ MODUŁY SYSTEMOWE I MOŻLIWOŚCI
-
-* **Skanowanie asynchroniczne (`02:SCAN` / `03:DUMP`):**
-  * Automatyczne wykrywanie aktywnych podsieci IPv4 (`LAN_SUBNET` via `ip -4 -o addr show scope global`) lub precyzyjne skanowanie wskazanej listy adresów (`TARGET_IPS`, np. `192.168.1.1,192.168.1.50`).
-  * Trzy tryby zakresu portów TCP: `FAST_SWEEP` (`1–1024`), `FULL_MATRIX` (`1–65535`) oraz `CUSTOM_LIST` (np. `22,80,443,8000-8080`).
-  * Pełna kontrola współbieżności (`800` / `2000` / `4000` lub własna wartość gniazd) oraz timeoutu per port.
-* **Rozpoznawanie urządzeń i usług:**
-  * Rozwiązywanie nazw hostów przez **mDNS (`avahi-resolve-address`)** oraz **Reverse DNS (`getent hosts`)**.
-  * Pobieranie i lokalne cache'owanie bazy producentów **MAC OUI** (źródła: GitHub/Nmap, IEEE, lokalne pliki systemowe) z podglądem statusu bazy bezpośrednio w HUD (`[U]` do ręcznej aktualizacji).
-  * **Banner grabbing** na otwartych portach (m.in. SSH, nagłówki `Server:` HTTP), pomiar latencji (`RTT`) oraz mapowanie popularnych protokołów.
-  * Interaktywna nawigacja w wynikach (`Tab` między listą `LIVE_NODES` a tabelą `EXPOSED_PORTS`, `[F]` filtrowanie portów dla wybranego hosta).
-* **Raporty i archiwum (`04:LOGS`):**
-  * Zapis wyników do dedykowanego katalogu (`./reports/` domyślnie, edytowalnego w konfiguracji) w formacie **JSON** (`[E]`) oraz **TXT** (`[T]`).
-  * Wbudowana przeglądarka zapisanych raportów (`[L]`) z podglądem treści oraz usuwaniem zbędnych plików (`[D]` / `Delete`).
-* **Inwentaryzacja, Topologia i Diff Audit (`05:INV` / `06:TOPO` / `07:DIFF`):**
-  * **Inventory (`05:INV`):** agreguje historię wszystkich urządzeń po adresie **MAC** (lub IP) ze wszystkich raportów `scan_report_*.json`, zapisując własne nazwy (`[N]`), role sieciowe (`[R]`) i notatki (`[M]`) w trwałej bazie `reports/inventory_db.json`. Eksport całej ewidencji do **Markdown** (`[W]`) oraz **CSV** (`[V]`).
-  * **Topology (`06:TOPO`):** generuje drzewo sieci z podziałem na **Rolę sieciową**, **Producenta (OUI)** lub **Podsieć `/24`** (`[G]`).
-  * **Diff Audit (`07:DIFF`):** automatycznie porównuje najnowszy skan z poprzednim, wskazując nowe urządzenia, hosty offline oraz nowo otwarte i zamknięte porty.
+> **System:** Linux — **Debian 12+ / Ubuntu 22.04+** (testowane na Ubuntu 24.04 x86_64).
+> Inne systemy nie są obsługiwane: program korzysta z narzędzi linuksowych (`ip`, `ping` z iputils, `/proc/net/arp`).
 
 ---
 
-## 🛠️ WYMAGANIA I KOMPILACJA
+## Spis treści
 
-* **System:** Linux (wymagane narzędzia `ip` z `iproute2` oraz `ping` z `iputils`; opcjonalnie `avahi-resolve-address` z `avahi-utils` dla nazw `.local`)
-* **Toolchain:** Rust (`cargo` / `rustc` 1.75+, edycja `2021`)
+1. [Funkcje](#funkcje)
+2. [Instalacja (Debian / Ubuntu)](#instalacja-debian--ubuntu)
+3. [Pierwsze uruchomienie](#pierwsze-uruchomienie)
+4. [GUI — zakładki](#gui--zakładki)
+5. [TUI — sterowanie](#tui--sterowanie)
+6. [Bazy danych, ostrzeżenia i weryfikacja usług](#bazy-danych-ostrzeżenia-i-weryfikacja-usług)
+7. [Pliki i katalogi](#pliki-i-katalogi)
+8. [Rozwiązywanie problemów](#rozwiązywanie-problemów)
+9. [Ograniczenia](#ograniczenia)
+10. [Dla deweloperów](#dla-deweloperów)
+11. [Aktualizacja i odinstalowanie](#aktualizacja-i-odinstalowanie)
+12. [Uwaga prawna](#uwaga-prawna)
+
+---
+
+## Funkcje
+
+- **Skanowanie** — automatyczne wykrycie podsieci lub lista adresów IP; porty `1–1024`, `1–65535` albo własna lista (`22,80,443,8000-8080`). Jedna globalna kolejka port × host, ustawialna równoległość (800 / 2000 / 4000 / własna) i **adaptacyjny timeout** liczony z RTT hosta.
+- **Rozpoznawanie** — producent z adresu MAC (IEEE + Wireshark, ~59 tys. prefiksów, wykrywanie losowych/prywatnych MAC telefonów), nazwy hostów (mDNS + reverse DNS), bannery usług, opisy portów (IANA + nmap).
+- **Ostrzeżenia bezpieczeństwa** — 5 poziomów (KRYTYCZNE → INFO) z uzasadnieniem i zaleceniem, m.in. Telnet, Docker API, ADB, Redis, VNC, RDP, SMB, X11, stare OpenSSH.
+- **Głęboka weryfikacja usług (GUI)** — sprawdza, co naprawdę działa na porcie (banner, HTTP, TLS, handshake X11, `tcpwrapped`, `nmap -sV`, `openssl`), i ponownie ocenia ryzyko.
+- **Inventory** — historia urządzeń ze wszystkich raportów, własne nazwy, role i notatki; eksport do Markdown/CSV.
+- **Topologia** — drzewo (TUI) i interaktywna mapa sieci (GUI).
+- **Diff** — porównanie dowolnych dwóch skanów lub skanu z całą historią: nowe/zniknięte urządzenia, otwarte/zamknięte porty, zmiany IP, nazw i wersji usług.
+- **Raporty** — JSON i TXT; oba interfejsy czytają raporty drugiego.
+
+---
+
+## Instalacja (Debian / Ubuntu)
+
+### 1. Pakiety systemowe
 
 ```bash
-# Klonowanie i budowanie zoptymalizowanej wersji release
-git clone https://github.com/procrastinating-pro/netrunner-async-scanner.git
-cd async-scanner
-cargo build --release
+sudo apt update
 
-# Uruchomienie pakietu
-./target/release/async-scanner
+# Wymagane: narzędzia sieciowe + kompilator C (potrzebny przy budowaniu biblioteki kryptograficznej)
+sudo apt install -y build-essential curl git iproute2 iputils-ping
+
+# Zalecane: nazwy hostów .local (mDNS), głęboka weryfikacja usług, font z symbolami dla GUI
+sudo apt install -y avahi-utils nmap openssl fonts-dejavu-core
+
+# Tylko dla GUI: biblioteki okna i OpenGL (na pulpicie zwykle są już zainstalowane)
+sudo apt install -y libgl1 libegl1 libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 \
+                    libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1
 ```
 
-> **Wskazówka:** Przy ustawieniu wysokiej współbieżności (`MAX_CONCURRENT = 2000` lub `4000`) podnieś limit otwartych deskryptorów plików w powłoce przed uruchomieniem:
-> ```bash
-> ulimit -n 65535
-> ```
+| Pakiet | Do czego | Bez niego |
+| :--- | :--- | :--- |
+| `iproute2` | wykrywanie podsieci (`ip addr`), tablica ARP (`ip neigh`) | program nie znajdzie podsieci |
+| `iputils-ping` | wykrywanie żywych hostów | żaden host nie zostanie wykryty |
+| `build-essential` | kompilacja | `cargo build` się nie powiedzie |
+| `avahi-utils` | nazwy `.local` (wymaga działającego `avahi-daemon`) | tylko nazwy z reverse DNS |
+| `nmap`, `openssl` | głęboka weryfikacja usług w GUI | działają tylko sondy wbudowane |
+| `fonts-dejavu-core` | symbole ✔ ✖ ⚡ w GUI | w miejscu symboli pojawią się kwadraty |
+
+### 2. Rust (przez rustup)
+
+**Rust z `apt` jest za stary** (Ubuntu 24.04 ma 1.75, Debian 12 — 1.63). Wymagane wersje:
+GUI — **Rust 1.95+**, sam TUI — **Rust 1.87+**.
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustc --version        # powinno pokazać 1.95 lub nowszą
+```
+
+Masz już rustup? Wystarczy `rustup update stable`.
+
+### 3. Budowanie i instalacja
+
+```bash
+git clone <adres-repozytorium> async-scanner
+cd async-scanner
+
+# Oba programy (TUI + GUI) do ~/.cargo/bin
+cargo install --path . --locked
+```
+
+Pierwsza kompilacja trwa kilka minut. Po instalacji oba polecenia są dostępne w PATH:
+
+```bash
+async-scanner      # TUI
+netrunner-gui      # GUI
+```
+
+**Serwer bez pulpitu** — tylko TUI, bez zależności graficznych (szybsza kompilacja):
+
+```bash
+cargo install --path . --locked --no-default-features --bin async-scanner
+```
+
+Bez instalacji (uruchamianie z katalogu projektu):
+
+```bash
+cargo build --release
+./target/release/async-scanner
+./target/release/netrunner-gui
+```
+
+### 4. (Opcjonalnie) Wysoka równoległość
+
+Przy `MAX_CONCURRENT` 2000 lub 4000 program otwiera tyle gniazd naraz. Domyślny limit deskryptorów (często 1024) może wtedy nie wystarczyć. Podnieś go w powłoce przed uruchomieniem:
+
+```bash
+ulimit -n 65535
+```
+
+Dla ustawienia 800 (domyślne) nie jest to potrzebne.
+
+### 5. (Opcjonalnie) Skrót w menu aplikacji
+
+Raporty trafiają do katalogu `reports/` **względem katalogu roboczego**, dlatego skrót uruchamia GUI w stałym katalogu `~/netrunner`:
+
+```bash
+mkdir -p ~/netrunner ~/.local/share/applications
+cat > ~/.local/share/applications/netrunner-gui.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=NETRUNNER // SUITE
+Comment=Skaner sieci LAN
+Exec=$HOME/.cargo/bin/netrunner-gui
+Path=$HOME/netrunner
+Icon=network-wired
+Terminal=false
+Categories=Network;Utility;
+EOF
+```
 
 ---
 
-## 🎮 STEROWANIE NEURALNYM INTERFEJSEM (TUI)
+## Pierwsze uruchomienie
 
-### Nawigacja globalna (poza aktywnym skanowaniem)
+1. Uruchom program **z katalogu, w którym mają być raporty** (np. `cd ~/netrunner && netrunner-gui`).
+2. Przy starcie program w tle pobiera bazy OUI i portów (~10 MB) do `~/.cache/async-scanner/`. Wymaga to internetu tylko raz — potem bazy odświeżają się co 30 dni, a bez sieci używana jest ostatnia kopia.
+3. Wybierz cel:
+   - **LAN_SUBNET** — cała podsieć interfejsu (wykryta automatycznie),
+   - **TARGET_IPS** — konkretne adresy, np. `192.168.1.1,192.168.1.50`.
+4. Wybierz zakres portów i uruchom skan: **JACK IN** (GUI) albo `S` / `Enter` (TUI).
+5. Zapisz wynik: **EXPORT JSON** (GUI) albo `E` (TUI). **Tylko raporty JSON trafiają do Inventory, mapy i porównań.**
+
+Program **nie wymaga roota** — korzysta ze zwykłych połączeń TCP i z systemowego `ping`, który na Debianie/Ubuntu działa bez uprawnień administratora.
+
+Typowy czas: podsieć `/24` z ~15 urządzeniami, porty 1–1024, 800 gniazd — kilkanaście sekund do minuty, zależnie od liczby hostów filtrujących porty.
+
+---
+
+## GUI — zakładki
+
+| Zakładka | Zawartość |
+| :--- | :--- |
+| `01 TELEMETRY` | Fazy skanu, postęp, przepustowość na żywo, ETA, log zdarzeń, zestawienie usług |
+| `02 DUMP` | Karty urządzeń i tabela portów: usługa (opis po najechaniu), **RYZYKO**, **WERYFIKACJA** |
+| `03 INVENTORY` | Wszystkie urządzenia z historii raportów; wyszukiwanie, filtry, szczegóły (historia IP, porty, pierwsze/ostatnie wykrycie); edycja nazwy, roli i notatki; eksport MD/CSV |
+| `04 TOPOLOGY` | Mapa sieci: gateway w centrum, grupy wg roli / producenta / podsieci; przeciąganie, zoom kółkiem, klik = szczegóły |
+| `05 DIFF` | Porównanie dowolnych dwóch raportów lub raportu z całą historią; 7 kategorii zmian; eksport MD |
+| `06 THREATS` | Audyt bezpieczeństwa bieżącego skanu lub raportu; filtr poziomu; zalecenia; eksport MD |
+
+Panel konfiguracji (po lewej, w zakładkach TELEMETRY i DUMP) zawiera też **DEEP_VERIFY** — patrz [weryfikacja usług](#głęboka-weryfikacja-usług-gui).
+
+---
+
+## TUI — sterowanie
+
+### Globalnie (także w trakcie skanu)
 
 | Klawisz | Akcja |
 | :--- | :--- |
-| `F1` | Przejdź do `01:CFG` (Konfiguracja) |
-| `F2` / `F3` | Przejdź do `02:SCAN` / `03:DUMP` (Wyniki ostatniego skanu) |
-| `F4` | Przejdź do `04:LOGS` (Przeglądarka raportów) |
-| `F5` | Przejdź do `05:INV` (Inwentaryzacja urządzeń) |
-| `F6` | Przejdź do `06:TOPO` (Drzewo topologii sieci) |
-| `F7` | Przejdź do `07:DIFF` (Porównanie zmian między skanami) |
-| `Ctrl+C` | Natychmiastowe wyjście z programu |
+| `F1` | `01:CFG` — konfiguracja |
+| `F2` | `02:SCAN` — telemetria skanu na żywo |
+| `F3` | `03:DUMP` — urządzenia i otwarte porty |
+| `F4` | `04:LOGS` — przeglądarka raportów |
+| `F5` / `F6` / `F7` | `05:INV` / `06:TOPO` / `07:DIFF` |
+| `Ctrl+C` | wyjście (przerywa trwający skan) |
 
-### `01:CFG` — Konfiguracja decku
-
-| Klawisz | Akcja |
-| :--- | :--- |
-| `↑` / `↓` lub `Tab` | Zmiana aktywnego pola konfiguracji |
-| `←` / `→` | Zmiana trybu celu, podsieci, trybu portów lub presetu `MAX_CONCURRENT` |
-| `0–9` / tekst / `Backspace` | Edycja pól (`TARGET_IPS`, `CUSTOM_PORTS`, `MAX_CONCURRENT`, `TIMEOUT`, `REPORTS_DIR`) |
-| `U` | Pobierz / wymuś aktualizację bazy producentów MAC OUI |
-| `S` lub `Enter` | Rozpocznij skanowanie sieci |
-| `L` / `I` / `P` / `A` | Szybkie przejście do: Logów (`L`), Inventory (`I`), Topology (`P`), Diff (`A`) |
-| `Q` | Wyjście z programu |
-
-### `02:SCAN` & `03:DUMP` — Skanowanie i wyniki na żywo
+### `01:CFG` — konfiguracja
 
 | Klawisz | Akcja |
 | :--- | :--- |
-| `Tab` | Przełącz fokus między listą `LIVE_NODES` a tabelą `EXPOSED_PORTS` |
-| `↑` / `↓` lub `J` / `K` | Wybór hosta (w `LIVE_NODES`) lub przewijanie portów (w `EXPOSED_PORTS`) |
-| `F` *(lub `Enter` na hoście)* | Włącz / wyłącz filtrowanie portów tylko dla zaznaczonego hosta |
-| `E` | Eksportuj raport do `.json` (automatycznie aktualizuje bazę Inventory) |
-| `T` | Eksportuj raport do `.txt` |
-| `Esc` lub `C` | Przerwij trwające skanowanie |
-| `R` *(po zakończeniu)* | Powrót do konfiguracji |
-| `Q` *(po zakończeniu)* | Wyjście z programu |
+| `↑` `↓` / `Tab` | zmiana pola |
+| `←` `→` | zmiana opcji (tryb celu, podsieć, zakres portów, równoległość, `ADAPTIVE_TTL`) |
+| znaki / `Backspace` | edycja pól tekstowych (`TARGET_IPS`, `CUSTOM_PORTS`, `MAX_CONCURRENT`, `TIMEOUT`, `REPORTS_DIR`) |
+| `S` / `Enter` | start skanu |
+| `U` | wymuś pobranie baz OUI i portów |
+| `L` / `I` / `P` / `A` | raporty / Inventory / topologia / Diff |
+| `Q` | wyjście |
 
-### `04:LOGS` — Przeglądarka raportów
-
-| Klawisz | Akcja |
-| :--- | :--- |
-| `↑` / `↓` lub `J` / `K` | Wybór pliku raportu z listy |
-| `←` / `→` lub `PgUp` / `PgDn` | Przewijanie podglądu treści raportu |
-| `D` lub `Delete` | Usuń zaznaczony plik raportu z dysku |
-| `Esc`, `B` lub `Q` | Powrót do konfiguracji |
-
-### `05:INV`, `06:TOPO` & `07:DIFF` — Analiza sieci i ewidencja
+### `02:SCAN` — telemetria
 
 | Klawisz | Akcja |
 | :--- | :--- |
-| `↑` / `↓` lub `J` / `K` | Nawigacja po liście urządzeń lub przewijanie widoku |
-| `N` / `R` / `M` | Edytuj własną nazwę (`N`), rolę (`R`) lub notatkę (`M`) w `05:INV` |
-| `O` | Filtruj tylko urządzenia `ONLINE` z ostatniego skanu |
-| `/` | Wyszukiwarka urządzeń po IP, MAC, nazwie, producencie lub roli |
-| `G` | Zmień grupowanie w `06:TOPO` (Rola sieciowa / Producent OUI / Podsieć `/24`) |
-| `W` / `V` | Eksportuj pełną inwentaryzację do Markdown (`W`) lub CSV (`V`) |
-| `U` | Przeładuj raporty z dysku |
-| `Tab` | Przełączaj między `05:INV` $\rightarrow$ `06:TOPO` $\rightarrow$ `07:DIFF` |
-| `B` lub `Esc` | Powrót do konfiguracji |
+| `Enter` / `D` | przejście do `03:DUMP` |
+| `E` / `T` | zapis raportu JSON / TXT |
+| `Esc` / `C` | przerwanie skanu |
+| `S` | nowy skan *(po zakończeniu)* |
+| `R` / `Esc` | powrót do konfiguracji *(po zakończeniu)* |
+| `Q` | wyjście *(po zakończeniu)* |
+
+### `03:DUMP` — wyniki
+
+| Klawisz | Akcja |
+| :--- | :--- |
+| `Tab` | fokus: lista urządzeń ↔ tabela portów |
+| `↑` `↓` / `J` `K` | wybór urządzenia / przewijanie portów |
+| `F` (lub `Enter` na urządzeniu) | pokaż porty tylko zaznaczonego urządzenia |
+| `E` / `T` | zapis raportu JSON / TXT |
+| `Esc` / `C` | przerwanie skanu *(w trakcie)* · powrót do `02:SCAN` *(po zakończeniu)* |
+| `R` | powrót do konfiguracji *(po zakończeniu)* |
+| `L` / `I` / `P` / `A` | raporty / Inventory / topologia / Diff |
+| `Q` | wyjście *(po zakończeniu)* |
+
+W tabeli portów ryzykowne usługi mają oznaczenie, np. `SMB ⚠MED`, `Telnet ⚠CRIT`.
+
+### `04:LOGS` — raporty
+
+| Klawisz | Akcja |
+| :--- | :--- |
+| `↑` `↓` / `J` `K` | wybór pliku |
+| `←` `→` / `PgUp` `PgDn` | przewijanie podglądu |
+| `D` / `Delete` | **usuwa plik raportu z dysku** |
+| `Esc` / `B` / `Q` | powrót |
+
+### `05:INV`, `06:TOPO`, `07:DIFF`
+
+| Klawisz | Akcja |
+| :--- | :--- |
+| `↑` `↓` / `J` `K` | nawigacja / przewijanie |
+| `N` / `R` / `M` | własna nazwa / zmiana roli / notatka *(Inventory)* |
+| `O` | tylko urządzenia ONLINE |
+| `/` | wyszukiwanie |
+| `G` | grupowanie topologii: rola / producent / podsieć |
+| `W` / `V` | eksport Inventory do Markdown / CSV |
+| `U` | przeładowanie raportów z dysku |
+| `Tab` | INV → TOPO → DIFF |
+| `B` / `Esc` | powrót do konfiguracji |
+| `Q` | wyjście |
+
+---
+
+## Bazy danych, ostrzeżenia i weryfikacja usług
+
+### Bazy referencyjne
+
+Pobierane automatycznie do `~/.cache/async-scanner/`, odświeżane co 30 dni (`U` w TUI, **SYNC OUI** w GUI wymusza pobranie).
+
+| Baza | Źródło | Zastosowanie |
+| :--- | :--- | :--- |
+| IEEE MA-L / MA-M / MA-S | `standards-oui.ieee.org` | oficjalne prefiksy MAC /24, /28, /36 |
+| Wireshark `manuf` | `wireshark.org` | uzupełnienia i wpisy spoza IEEE |
+| `nmap-services` | repozytorium nmap | nazwy usług i częstość występowania portów |
+| IANA Port Registry | `iana.org` | oficjalne opisy portów |
+
+Producent jest dobierany po **najdłuższym pasującym prefiksie** (/36 → /28 → /24). Adresy **lokalnie administrowane** (losowe MAC iPhone/Android, Docker `02:42…`, QEMU `52:54:00…`) są rozpoznawane i opisane — nie ma ich w żadnym rejestrze z definicji.
+
+### Ostrzeżenia bezpieczeństwa
+
+| Poziom | Przykłady |
+| :--- | :--- |
+| **KRYTYCZNE** | Telnet (23), Docker API bez TLS (2375), rsh/rlogin (512–514), vsFTPd 2.3.4 |
+| **WYSOKIE** | FTP, RDP, VNC, możliwe ADB (5555), Redis, MongoDB, Elasticsearch, możliwy X11 (6000–6063), TR-069, stare OpenSSH |
+| **ŚREDNIE** | SMB, NetBIOS, bazy danych w sieci, MQTT bez TLS, kamery RTSP, NFS, OpenSSH 8.5–9.7 (CVE-2024-6387) |
+| **NISKIE** | HTTP bez TLS, panele na portach alternatywnych, UPnP, drukowanie surowe |
+| **INFO** | SSH, DNS, iPhone (62078), banner ujawniający wersję |
+
+Każde ostrzeżenie ma **„dlaczego”** i **„co zrobić”**. Widać je w logu skanu, telemetrii (`THREATS`), tabeli portów, zakładce GUI `06 THREATS` oraz w raportach (TXT: sekcja ostrzeżeń; JSON: pola `risk`, `findings`).
+
+Ocena jest heurystyczna: numer portu nie gwarantuje usługi, a dystrybucje łatają podatności bez zmiany numeru wersji. Ostrzeżenie oznacza „sprawdź”, nie potwierdzoną podatność — do potwierdzenia służy weryfikacja poniżej.
+
+### Głęboka weryfikacja usług (GUI)
+
+Przycisk **„Zweryfikuj usługę”** przy porcie (`02 DUMP`, `06 THREATS`) sprawdza w tle, co naprawdę działa na porcie:
+
+- **sondy wbudowane** (zawsze): banner, żądanie HTTP (`Server`, tytuł strony), wykrycie TLS, **handshake X11** (czy serwer X wpuszcza bez autoryzacji), wykrycie `tcpwrapped`;
+- **`nmap -sV`** (dla 6000–6063 z `--script x11-access`, dla portów TLS z `ssl-cert`) — jeśli zainstalowany;
+- **`openssl s_client`** — Subject, Issuer, ważność i wersja TLS certyfikatu — jeśli zainstalowany.
+
+Wynik pojawia się przy porcie; kliknięcie otwiera szczegóły z surowymi wynikami. Ryzyko jest **oceniane ponownie dla rzeczywistej usługi**, np.:
+
+| Przed | Wynik weryfikacji | Po |
+| :--- | :--- | :--- |
+| 6000 „możliwy X11” — WYSOKIE | `tcpwrapped` | NISKIE |
+| 6000 „możliwy X11” — WYSOKIE | X11 przyjmuje połączenie bez autoryzacji | KRYTYCZNE |
+| 6000 „możliwy X11” — WYSOKIE | to serwer HTTP | ocena jak dla HTTP |
+| 8883 | MQTT po TLS 1.3, certyfikat producenta | INFO |
+
+Panel **DEEP_VERIFY** ustala reakcję po skanie na porty WYSOKIE/KRYTYCZNE:
+**RĘCZNIE** (tylko przyciski) · **PYTAJ** (okno z listą portów do zaznaczenia) · **AUTOMATYCZNIE** (weryfikacja od razu).
+Naraz działają maks. 3 weryfikacje; `nmap -sV` potrafi trwać 5–30 s na port. Raport JSON z GUI zawiera wynik weryfikacji (`verified`) i zaktualizowane ryzyko.
+
+---
+
+## Pliki i katalogi
+
+| Ścieżka | Zawartość |
+| :--- | :--- |
+| `./reports/scan_report_<czas>.json` | raporty skanów (źródło Inventory, mapy i Diff) |
+| `./reports/scan_report_<czas>.txt` | raporty tekstowe |
+| `./reports/inventory_db.json` | Twoje nazwy, role i notatki urządzeń |
+| `./reports/network_inventory.{md,csv}` | eksport Inventory |
+| `./reports/diff_report_*.md`, `security_audit_*.md` | eksporty z GUI |
+| `~/.cache/async-scanner/` | pobrane bazy OUI i portów |
+
+`./reports` jest względny wobec **katalogu, z którego uruchamiasz program**. Można go zmienić w polu `REPORTS_DIR` (także na ścieżkę bezwzględną, np. `/home/ja/netrunner/reports`).
+
+---
+
+## Rozwiązywanie problemów
+
+| Objaw | Przyczyna i rozwiązanie |
+| :--- | :--- |
+| `[ERR // NO_LINK] Nie wykryto żadnych aktywnych podsieci IPv4` (TUI) | brak `iproute2` albo brak adresu IPv4 na interfejsie: `sudo apt install iproute2`, sprawdź `ip -4 addr` |
+| Skan nie znajduje żadnych hostów | brak `iputils-ping` (`sudo apt install iputils-ping`) lub sieć blokuje ICMP — zob. [Ograniczenia](#ograniczenia) |
+| `Too many open files` / brak wyników przy 2000–4000 gniazd | `ulimit -n 65535` przed uruchomieniem albo zmniejsz `MAX_CONCURRENT` |
+| `OUI NONE` / producenci `UNKNOWN_OUI` | pierwsze uruchomienie bez internetu — połącz się i użyj `U` / **SYNC OUI** |
+| Brak nazw `.local` | zainstaluj `avahi-utils` i upewnij się, że działa `avahi-daemon` (`systemctl status avahi-daemon`) |
+| Kwadraty zamiast symboli w GUI | `sudo apt install fonts-dejavu-core` |
+| GUI nie startuje przez SSH | GUI wymaga pulpitu (X11/Wayland); przez SSH użyj `async-scanner` (TUI) |
+| GUI: błąd OpenGL/EGL lub Wayland | doinstaluj pakiety GUI z kroku 1; na Wayland spróbuj trybu X11: `WAYLAND_DISPLAY= netrunner-gui` |
+| Weryfikacja pokazuje „nmap — brak w systemie” | `sudo apt install nmap openssl` i uruchom GUI ponownie |
+| `cargo` zgłasza za starą wersję Rusta | `rustup update stable` (GUI wymaga 1.95+) |
+| Inventory / mapa / Diff są puste | zapisz skan jako **JSON** i sprawdź, czy uruchamiasz program z tego samego katalogu (lub ustaw ten sam `REPORTS_DIR`) |
+| Po awarii terminal „zepsuty” | program przywraca terminal przy panice; gdyby nie — wpisz `reset` |
+
+---
+
+## Ograniczenia
+
+- **Wykrywanie hostów działa przez ICMP (`ping`)** — także w trybie `TARGET_IPS`. Urządzenia, które nie odpowiadają na ping (np. Windows z domyślną zaporą), **nie zostaną przeskanowane**.
+- Tylko **IPv4** i tylko **TCP** (bez UDP — np. SNMP, mDNS, SSDP nie są skanowane).
+- Adres MAC i producent są dostępne tylko dla urządzeń w tym samym segmencie sieci (tablica ARP); za routerem widać tylko IP.
+- Duże podsieci (np. `/16` = 65 tys. adresów) oznaczają tyle samo procesów `ping` — skanuj mniejsze zakresy.
+- Ocena ryzyka jest heurystyczna — patrz [ostrzeżenia](#ostrzeżenia-bezpieczeństwa).
+
+---
+
+## Dla deweloperów
+
+```bash
+cargo test --release                      # testy jednostkowe (skaner, OUI, porty, ryzyko, weryfikacja, raporty, UI)
+cargo clippy --release --all-targets
+
+# Testy na żywych bazach (pobierają ~10 MB) i na Twoich raportach z ./reports
+cargo test --release --test live_databases real -- --ignored --nocapture
+
+# Głęboka weryfikacja wybranych portów z terminala
+VERIFY_TARGETS="192.168.1.3:6000,192.168.1.3:8883" \
+  cargo test --release --test live_databases verify -- --ignored --nocapture
+
+# Zrzut ekranu GUI na danych przykładowych (nic nie skanuje); zakładki: dump, inventory, topology, diff, threats
+NETRUNNER_SCREENSHOT=/tmp/gui.png NETRUNNER_SCREENSHOT_TAB=dump ./target/release/netrunner-gui
+```
+
+Struktura:
+
+```
+src/
+├── lib.rs           # biblioteka wspólna dla TUI i GUI
+├── engine.rs        # wykrywanie hostów, MAC, nazwy, skan portów, banner grabbing
+├── oui.rs           # baza producentów MAC (IEEE + Wireshark), losowe MAC
+├── portdb.rs        # baza portów (nmap-services + IANA)
+├── dbcache.rs       # pobieranie i cache baz w ~/.cache/async-scanner
+├── security.rs      # reguły ryzyka i ostrzeżenia
+├── verify.rs        # głęboka weryfikacja usług (sondy, nmap, openssl)
+├── inventory.rs     # Inventory, topologia, porównywanie raportów
+├── report.rs        # raporty JSON / TXT
+├── main.rs          # TUI (async-scanner)
+├── bin/netrunner-gui.rs   # GUI (netrunner-gui)
+└── gui/             # widoki GUI: analysis (INV/TOPO/DIFF), threats, verify_ui
+tests/live_databases.rs    # testy sieciowe (#[ignore])
+```
+
+---
+
+## Aktualizacja i odinstalowanie
+
+```bash
+# Aktualizacja
+cd async-scanner && git pull
+cargo install --path . --locked --force
+
+# Odinstalowanie
+cargo uninstall async-scanner
+rm -rf ~/.cache/async-scanner
+rm -f ~/.local/share/applications/netrunner-gui.desktop
+# raporty (./reports) usuń ręcznie, jeśli nie są potrzebne
+```
+
+---
+
+## Uwaga prawna
+
+Skanuj **wyłącznie sieci i urządzenia, do których masz uprawnienia** — własną sieć domową lub sieć, na której skanowanie masz zgodę administratora. Skanowanie cudzych systemów bez zgody może naruszać prawo (w Polsce m.in. art. 267–269b Kodeksu karnego) oraz regulaminy dostawców internetu.
