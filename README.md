@@ -43,7 +43,7 @@ Asynchroniczny skaner sieci lokalnej, silnik inwentaryzacji urządzeń oraz anal
 
 ```bash
 # Klonowanie i budowanie zoptymalizowanej wersji release
-git clone <adres-repozytorium>
+git clone https://github.com/procrastinating-pro/netrunner-async-scanner.git
 cd async-scanner
 cargo build --release
 
