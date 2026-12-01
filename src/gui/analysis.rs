@@ -539,9 +539,14 @@ impl GuiApp {
                     txt(3, x.vendor.clone(), TEXT_LIGHT);
                     txt(4, role, rc);
                     let open = open_port_count(x);
+                    let ver = x.ports.values().filter(|p| p.verified.is_some()).count();
                     txt(
                         5,
-                        open.to_string(),
+                        if ver > 0 {
+                            format!("{open} ✔{ver}")
+                        } else {
+                            open.to_string()
+                        },
                         if open > 0 { NEON_MAGENTA } else { GRID_DIM },
                     );
                     txt(6, x.seen_count.to_string(), DIM_VIOLET);
@@ -585,6 +590,8 @@ impl GuiApp {
         };
         let (first_ts, last_ts) = (ts_of(&x.first_seen_report), ts_of(&x.last_seen_report));
 
+        let ip = x.latest_ip.parse::<Ipv4Addr>().ok();
+        let mut vaction: Option<super::verify_ui::VerifyAction> = None;
         egui::ScrollArea::vertical()
             .id_salt("dossier")
             .auto_shrink([false; 2])
@@ -632,8 +639,26 @@ impl GuiApp {
                             x.hostname.clone().unwrap_or_else(|| "—".into()),
                             TEXT_LIGHT,
                         );
-                        kv_row(ui, "PIERWSZY RAZ", fmt_ts(first_ts), DIM_VIOLET);
-                        kv_row(ui, "OSTATNIO", fmt_ts(last_ts), DIM_VIOLET);
+                        kv_row(
+                            ui,
+                            "PIERWSZY RAZ",
+                            if x.first_seen_report.is_empty() {
+                                "— (znane tylko z weryfikacji usług)".to_string()
+                            } else {
+                                fmt_ts(first_ts)
+                            },
+                            DIM_VIOLET,
+                        );
+                        kv_row(
+                            ui,
+                            "OSTATNIO",
+                            if x.last_seen_report.is_empty() {
+                                "—".to_string()
+                            } else {
+                                fmt_ts(last_ts)
+                            },
+                            DIM_VIOLET,
+                        );
                         kv_row(
                             ui,
                             "WIDZIANY",
@@ -647,8 +672,19 @@ impl GuiApp {
                 if x.ports.is_empty() {
                     ui.label(RichText::new("nigdy nie wykryto otwartych portów").color(DIM_VIOLET));
                 }
+                let verified_n = x.ports.values().filter(|p| p.verified.is_some()).count();
+                if verified_n > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "✔ zweryfikowane usługi: {verified_n} / {} (zapisane w inventory_db.json)",
+                            x.ports.len()
+                        ))
+                        .small()
+                        .color(ACID_GREEN),
+                    );
+                }
                 egui::Grid::new("dossier_ports")
-                    .num_columns(4)
+                    .num_columns(5)
                     .spacing([14.0, 4.0])
                     .striped(true)
                     .show(ui, |ui| {
@@ -659,17 +695,29 @@ impl GuiApp {
                                 ("hist", GRID_DIM)
                             };
                             ui.label(RichText::new(format!("{}/tcp", p.port)).color(c).strong());
-                            let findings = match x.latest_ip.parse::<Ipv4Addr>() {
-                                Ok(ip) => self.findings_for(ip, p.port, p.banner.as_deref()),
-                                Err(_) => async_scanner::security::assess_port(
+                            // ryzyko: weryfikacja z tej sesji → zapisana w bazie → z numeru portu
+                            let session = ip.and_then(|ip| self.verify_done.get(&(ip, p.port)));
+                            let findings = match (session, &p.verified, ip) {
+                                (Some(_), _, Some(ip)) => {
+                                    self.findings_for(ip, p.port, p.banner.as_deref())
+                                }
+                                (None, Some(vs), _) if !vs.findings.is_empty() => vs.findings(p.port),
+                                _ => async_scanner::security::assess_port(
                                     p.port,
                                     p.banner.as_deref(),
                                 ),
                             };
                             super::threats::risk_chip(ui, &findings);
-                            ui.label(
-                                RichText::new(format!("{} {}", st, p.service)).color(NEON_CYAN),
-                            );
+                            let svc = if p.service.is_empty() || p.service == "—" {
+                                self.port_db.service_name(p.port)
+                            } else {
+                                p.service.clone()
+                            };
+                            ui.label(RichText::new(format!("{st} {svc}")).color(NEON_CYAN))
+                                .on_hover_text(self.port_db.describe(p.port));
+                            if let Some(a) = verified_cell(self, ui, ip, p) {
+                                vaction = Some(a);
+                            }
                             ui.label(
                                 RichText::new(p.banner.as_deref().unwrap_or("—"))
                                     .color(CYBER_YELLOW),
@@ -746,6 +794,7 @@ impl GuiApp {
                     }
                 });
             });
+        self.apply_verify_action(vaction);
     }
 
     // ---------- TOPOLOGY ----------
@@ -1519,5 +1568,145 @@ fn info_card(p: &egui::Painter, pos: Pos2, x: &AssetRecord, bounds: Rect, pinned
     if pinned && !x.meta.note.is_empty() {
         let note: String = x.meta.note.chars().take(36).collect();
         line(format!("NOTE {note}"), DIM_VIOLET, false);
+    }
+}
+
+/// Komórka „WERYFIKACJA” w panelu urządzenia: wynik z tej sesji, zapisany wynik z bazy
+/// albo przycisk weryfikacji.
+fn verified_cell(
+    app: &GuiApp,
+    ui: &mut Ui,
+    ip: Option<Ipv4Addr>,
+    p: &async_scanner::inventory::PortSnapshot,
+) -> Option<super::verify_ui::VerifyAction> {
+    use super::verify_ui::VerifyAction;
+    if let Some(ip) = ip {
+        let k = (ip, p.port);
+        if app.vui.pending.contains_key(&k) || app.verify_done.contains_key(&k) {
+            return app.verify_cell(ui, ip, p.port);
+        }
+    }
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if let Some(v) = &p.verified {
+            let color = match v.status.as_str() {
+                "Identified" => ACID_GREEN,
+                "TcpWrapped" => NEON_PURPLE,
+                _ => DIM_VIOLET,
+            };
+            let text: String = v.summary.chars().take(30).collect();
+            ui.label(RichText::new(format!("✔ {text}")).color(color))
+                .on_hover_ui(|ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(RichText::new(&v.summary).color(color).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "zweryfikowano: {} · IP {} · {}",
+                            fmt_ts(Some(v.verified_at)),
+                            v.ip,
+                            v.tools.join(" + ")
+                        ))
+                        .small()
+                        .color(DIM_VIOLET),
+                    );
+                    for (k, val) in [
+                        ("usługa", &v.service),
+                        ("produkt", &v.product),
+                        ("HTTP Server", &v.http_server),
+                        ("X11", &v.x11),
+                        ("TLS Subject", &v.tls_subject),
+                        ("TLS Issuer", &v.tls_issuer),
+                        ("TLS ważny do", &v.tls_not_after),
+                    ] {
+                        if let Some(val) = val.as_deref().filter(|s| !s.is_empty()) {
+                            ui.label(RichText::new(format!("{k}: {val}")).color(TEXT_LIGHT));
+                        }
+                    }
+                    for f in v.findings.iter().take(2) {
+                        ui.label(
+                            RichText::new(format!("{} — {}", f.severity, f.title))
+                                .color(CYBER_YELLOW),
+                        );
+                    }
+                });
+            ui.label(
+                RichText::new(fmt_ts(Some(v.verified_at)))
+                    .small()
+                    .color(GRID_DIM),
+            );
+            if let Some(ip) = ip {
+                if ui
+                    .small_button("↻")
+                    .on_hover_text("zweryfikuj ponownie")
+                    .clicked()
+                {
+                    action = Some(VerifyAction::Start(ip, p.port));
+                }
+            }
+        } else {
+            if let Some(note) = &p.verified_note {
+                ui.label(RichText::new(format!("✔ {note}")).color(ACID_GREEN))
+                    .on_hover_text("wynik z raportu JSON");
+            }
+            if let Some(ip) = ip {
+                let b = egui::Button::new(RichText::new("Zweryfikuj").small().color(NEON_CYAN))
+                    .stroke(Stroke::new(1.0, NEON_CYAN.gamma_multiply(0.6)))
+                    .fill(BG_RAISED);
+                if ui
+                    .add(b)
+                    .on_hover_text(format!(
+                        "sprawdź usługę na {ip}:{} (urządzenie musi być osiągalne)",
+                        p.port
+                    ))
+                    .clicked()
+                {
+                    action = Some(VerifyAction::Start(ip, p.port));
+                }
+            }
+        }
+    });
+    action
+}
+
+impl GuiApp {
+    /// Klucz urządzenia dla IP: MAC z bieżącego skanu → rekord Inventory o tym IP → `IP:…`.
+    fn device_key_for(&self, ip: Ipv4Addr) -> String {
+        if let Some(h) = self.active_hosts.iter().find(|h| h.ip == ip) {
+            return async_scanner::inventory::normalize_device_key(
+                h.mac.as_deref(),
+                &ip.to_string(),
+            );
+        }
+        let ips = ip.to_string();
+        if let Some(a) = self.analysis.assets.iter().find(|a| a.latest_ip == ips) {
+            return a.key.clone();
+        }
+        async_scanner::inventory::normalize_device_key(None, &ips)
+    }
+
+    /// Zapisuje wynik weryfikacji do inventory_db.json i odświeża Inventory.
+    pub(super) fn persist_verification(
+        &mut self,
+        v: &async_scanner::verify::Verification,
+        findings: &[async_scanner::security::Finding],
+    ) {
+        let key = self.device_key_for(v.ip);
+        let rec = async_scanner::inventory::VerifiedService::from_verification(v, findings);
+        // bieżąca wersja z dysku — żeby nie nadpisać zmian zrobionych w międzyczasie w TUI
+        let path = self.reports_path().join(INVENTORY_DB_FILE);
+        if path.exists() {
+            self.analysis.db = load_inventory_db(&path);
+        }
+        if !self.analysis.db.record_verification(&key, v.port, rec) {
+            return;
+        }
+        match save_inventory_db(&path, &self.analysis.db) {
+            Ok(()) => {
+                let a = &mut self.analysis;
+                a.assets = build_asset_records(&a.reports, &a.db);
+                async_scanner::inventory::refresh_vendors(&mut a.assets, &self.oui_db);
+            }
+            Err(e) => self.notify(format!("INV_WRITE_ERR // {e}"), ERR_RED),
+        }
     }
 }

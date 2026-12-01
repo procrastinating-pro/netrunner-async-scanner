@@ -70,6 +70,9 @@ pub struct ReportOpenPort {
     pub latency_ms: f64,
     #[serde(default)]
     pub banner: Option<String>,
+    /// Podsumowanie głębokiej weryfikacji zapisane w raporcie z GUI (jeśli była).
+    #[serde(default)]
+    pub verified: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -86,6 +89,126 @@ pub struct InventoryMetadata {
 pub struct InventoryDb {
     #[serde(default)]
     pub assets: BTreeMap<String, InventoryMetadata>,
+    /// Zweryfikowane usługi: klucz urządzenia (`MAC:…` / `IP:…`) → port → wynik weryfikacji.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, BTreeMap<u16, VerifiedService>>,
+}
+
+/// Ustalenie bezpieczeństwa zapisane razem z wynikiem weryfikacji.
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct StoredFinding {
+    pub severity: String,
+    pub title: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub advice: String,
+}
+
+/// Trwały zapis wyniku głębokiej weryfikacji usługi (sekcja `services` w inventory_db.json).
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct VerifiedService {
+    /// Jednolinijkowe podsumowanie, np. „ssl/mqtt · TLS CN: …” albo „tcpwrapped”.
+    pub summary: String,
+    /// `Identified` / `TcpWrapped` / `Unknown` / `Closed`.
+    pub status: String,
+    /// Adres IP, pod którym usługa była weryfikowana.
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub product: Option<String>,
+    #[serde(default)]
+    pub http_server: Option<String>,
+    #[serde(default)]
+    pub x11: Option<String>,
+    #[serde(default)]
+    pub tls_subject: Option<String>,
+    #[serde(default)]
+    pub tls_issuer: Option<String>,
+    #[serde(default)]
+    pub tls_not_after: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Czas weryfikacji, sekundy UNIX.
+    #[serde(default)]
+    pub verified_at: u64,
+    /// Ryzyko ocenione ponownie po weryfikacji (od najpoważniejszego).
+    #[serde(default)]
+    pub findings: Vec<StoredFinding>,
+}
+
+impl VerifiedService {
+    pub fn from_verification(
+        v: &crate::verify::Verification,
+        findings: &[crate::security::Finding],
+    ) -> Self {
+        Self {
+            summary: v.summary(),
+            status: format!("{:?}", v.status),
+            ip: v.ip.to_string(),
+            service: v.service.clone(),
+            product: v.product.clone(),
+            http_server: v.http_server.clone(),
+            x11: v.x11.as_ref().map(|x| format!("{x:?}")),
+            tls_subject: v.tls.as_ref().map(|t| t.subject.clone()),
+            tls_issuer: v.tls.as_ref().map(|t| t.issuer.clone()),
+            tls_not_after: v.tls.as_ref().map(|t| t.not_after.clone()),
+            tools: v.tools.iter().map(|t| t.to_string()).collect(),
+            verified_at: crate::report::unix_now(),
+            findings: findings
+                .iter()
+                .map(|f| StoredFinding {
+                    severity: f.severity.short().to_string(),
+                    title: f.title.clone(),
+                    why: f.why.clone(),
+                    advice: f.advice.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Czy wynik jest rozstrzygający (rozpoznana usługa / tcpwrapped), a nie „brak odpowiedzi”.
+    pub fn is_conclusive(&self) -> bool {
+        matches!(self.status.as_str(), "Identified" | "TcpWrapped")
+    }
+
+    /// Zapisane ustalenia jako `security::Finding` (do wskaźników ryzyka).
+    pub fn findings(&self, port: u16) -> Vec<crate::security::Finding> {
+        self.findings
+            .iter()
+            .map(|f| crate::security::Finding {
+                severity: crate::security::Severity::parse(&f.severity)
+                    .unwrap_or(crate::security::Severity::Info),
+                port,
+                title: f.title.clone(),
+                why: f.why.clone(),
+                advice: f.advice.clone(),
+            })
+            .collect()
+    }
+}
+
+impl InventoryDb {
+    /// Zapisuje wynik weryfikacji. Wynik nierozstrzygający („brak odpowiedzi”) nie nadpisuje
+    /// wcześniejszego rozpoznania usługi — urządzenie mogło być chwilowo uśpione.
+    /// Zwraca `true`, jeśli zapis zmienił bazę.
+    pub fn record_verification(
+        &mut self,
+        device_key: &str,
+        port: u16,
+        rec: VerifiedService,
+    ) -> bool {
+        let ports = self.services.entry(device_key.to_string()).or_default();
+        if let Some(old) = ports.get(&port) {
+            if old.is_conclusive() && !rec.is_conclusive() {
+                return false;
+            }
+        }
+        ports.insert(port, rec);
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +218,10 @@ pub struct PortSnapshot {
     pub latency_ms: f64,
     pub banner: Option<String>,
     pub is_open_in_latest: bool,
+    /// Trwały wynik głębokiej weryfikacji (z inventory_db.json).
+    pub verified: Option<VerifiedService>,
+    /// Podsumowanie weryfikacji z raportu JSON — gdy brak wpisu w bazie.
+    pub verified_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -350,10 +477,50 @@ pub fn build_asset_records(reports: &[LoadedReport], db: &InventoryDb) -> Vec<As
                             latency_ms: op.latency_ms,
                             banner: op.banner.clone(),
                             is_open_in_latest: is_latest,
+                            verified: None,
+                            verified_note: op.verified.clone(),
                         },
                     );
                 }
             }
+        }
+    }
+
+    // Zweryfikowane usługi z bazy: dołącz do portów (także portów spoza raportów — np.
+    // zweryfikowanych przed zapisaniem skanu) i do urządzeń, których nie ma w raportach.
+    for (key, ports) in &db.services {
+        let record = map.entry(key.clone()).or_insert_with(|| {
+            let ip = ports
+                .values()
+                .next()
+                .map(|v| v.ip.clone())
+                .unwrap_or_default();
+            AssetRecord {
+                key: key.clone(),
+                latest_ip: ip.clone(),
+                all_ips: [ip].into_iter().filter(|i| !i.is_empty()).collect(),
+                mac: key.strip_prefix("MAC:").map(str::to_string),
+                hostname: None,
+                vendor: "Unknown".to_string(),
+                seen_count: 0,
+                first_seen_report: String::new(),
+                last_seen_report: String::new(),
+                online_in_latest: false,
+                ports: BTreeMap::new(),
+                meta: db.assets.get(key).cloned().unwrap_or_default(),
+            }
+        });
+        for (port, v) in ports {
+            let snap = record.ports.entry(*port).or_insert_with(|| PortSnapshot {
+                port: *port,
+                service: v.service.clone().unwrap_or_default(),
+                latency_ms: 0.0,
+                banner: None,
+                is_open_in_latest: false,
+                verified: None,
+                verified_note: None,
+            });
+            snap.verified = Some(v.clone());
         }
     }
 
@@ -948,6 +1115,73 @@ mod tests {
             &NetworkSnapshot::from_report(&b),
         );
         assert!(same.entries.is_empty());
+    }
+
+    #[test]
+    fn verified_services_persist_and_attach_to_assets() {
+        use crate::verify::{Verification, VerifyStatus};
+        let mk = |status, service: Option<&str>| Verification {
+            ip: "10.0.0.3".parse().unwrap(),
+            port: 6000,
+            status,
+            service: service.map(String::from),
+            product: None,
+            tls: None,
+            x11: None,
+            http_server: None,
+            http_status: None,
+            banner: None,
+            log: vec![],
+            tools: vec!["native", "nmap"],
+            took: std::time::Duration::from_secs(1),
+        };
+        let mut db = InventoryDb::default();
+        let key = "MAC:AA:AA:AA:AA:AA:03";
+        let v = mk(VerifyStatus::TcpWrapped, None);
+        let f = crate::verify::reassess(6000, None, &v);
+        assert!(db.record_verification(key, 6000, VerifiedService::from_verification(&v, &f)));
+        // „brak odpowiedzi” nie nadpisuje rozstrzygającego wyniku
+        let closed = mk(VerifyStatus::Closed, None);
+        assert!(!db.record_verification(
+            key,
+            6000,
+            VerifiedService::from_verification(&closed, &[])
+        ));
+
+        // zapis → odczyt JSON (ten sam plik czyta TUI)
+        let json = serde_json::to_string(&db).unwrap();
+        let back: InventoryDb = serde_json::from_str(&json).unwrap();
+        // stary format bez sekcji `services` nadal się wczytuje
+        let old: InventoryDb = serde_json::from_str(r#"{"assets":{}}"#).unwrap();
+        assert!(old.services.is_empty());
+
+        let r = report(
+            r#"{"active_hosts":[{"ip":"10.0.0.3","mac":"AA:AA:AA:AA:AA:03","vendor":"Q"}],
+            "hosts":[{"ip":"10.0.0.3","mac":"AA:AA:AA:AA:AA:03","open_ports":[{"port":6000,"service":"X11"},{"port":8883,"service":"","verified":"ssl/mqtt"}]}]}"#,
+        );
+        let assets = build_asset_records(
+            &[LoadedReport {
+                filename: "scan_report_1.json".into(),
+                ts: Some(1),
+                report: r,
+            }],
+            &back,
+        );
+        let p = &assets[0].ports[&6000];
+        assert_eq!(p.verified.as_ref().unwrap().summary, "tcpwrapped");
+        assert_eq!(
+            p.verified.as_ref().unwrap().findings(6000)[0].severity,
+            crate::security::Severity::Low
+        );
+        assert_eq!(
+            assets[0].ports[&8883].verified_note.as_deref(),
+            Some("ssl/mqtt")
+        );
+
+        // urządzenie znane tylko z weryfikacji (bez raportu) też trafia do Inventory
+        let only = build_asset_records(&[], &back);
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].latest_ip, "10.0.0.3");
     }
 
     #[test]

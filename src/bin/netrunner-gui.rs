@@ -63,7 +63,16 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NETRUNNER // SUITE")
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size(
+                // NETRUNNER_SCREENSHOT_SIZE=1440x1300 — rozmiar okna w trybie zrzutu ekranu
+                std::env::var("NETRUNNER_SCREENSHOT_SIZE")
+                    .ok()
+                    .and_then(|v| {
+                        let (w, h) = v.split_once('x')?;
+                        Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+                    })
+                    .unwrap_or([1440.0, 900.0]),
+            )
             .with_min_inner_size([1100.0, 700.0]),
         ..Default::default()
     };
@@ -439,6 +448,7 @@ impl GuiApp {
         self.total_planned = 0;
         self.total_scanned = 0;
         self.open_ports.clear();
+        self.cancel_verify_queue(false);
         self.verify_done.clear();
         self.vui.prompt = None;
         self.vui.detail = None;
@@ -834,6 +844,9 @@ impl GuiApp {
                 self.verify_done.clear();
                 self.vui.pending.clear();
                 self.vui.mode = verify_ui::VerifyMode::Ask;
+                if std::env::var("NETRUNNER_SCREENSHOT_SCOPE").as_deref() == Ok("all") {
+                    self.vui.scope = verify_ui::VerifyScope::All;
+                }
                 self.after_scan_risk_check();
             }
         }

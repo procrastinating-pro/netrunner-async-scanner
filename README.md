@@ -46,7 +46,7 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 - **Rozpoznawanie** — producent z adresu MAC (IEEE + Wireshark, ~59 tys. prefiksów, wykrywanie losowych/prywatnych MAC telefonów), nazwy hostów (mDNS + reverse DNS), bannery usług, opisy portów (IANA + nmap).
 - **Ostrzeżenia bezpieczeństwa** — 5 poziomów (KRYTYCZNE → INFO) z uzasadnieniem i zaleceniem, m.in. Telnet, Docker API, ADB, Redis, VNC, RDP, SMB, X11, stare OpenSSH.
 - **Głęboka weryfikacja usług (GUI)** — sprawdza, co naprawdę działa na porcie (banner, HTTP, TLS, handshake X11, `tcpwrapped`, `nmap -sV`, `openssl`), i ponownie ocenia ryzyko.
-- **Inventory** — historia urządzeń ze wszystkich raportów, własne nazwy, role i notatki; eksport do Markdown/CSV.
+- **Inventory** — historia urządzeń ze wszystkich raportów, własne nazwy, role i notatki, **trwale zapisane wyniki weryfikacji usług**; eksport do Markdown/CSV.
 - **Topologia** — drzewo (TUI) i interaktywna mapa sieci (GUI).
 - **Diff** — porównanie dowolnych dwóch skanów lub skanu z całą historią: nowe/zniknięte urządzenia, otwarte/zamknięte porty, zmiany IP, nazw i wersji usług.
 - **Raporty** — JSON i TXT; oba interfejsy czytają raporty drugiego.
@@ -96,7 +96,7 @@ Masz już rustup? Wystarczy `rustup update stable`.
 ### 3. Budowanie i instalacja
 
 ```bash
-git clone "https://github.com/procrastinating-pro/netrunner-async-scanner.git" async-scanner
+git clone <adres-repozytorium> async-scanner
 cd async-scanner
 
 # Oba programy (TUI + GUI) do ~/.cargo/bin
@@ -177,7 +177,7 @@ Typowy czas: podsieć `/24` z ~15 urządzeniami, porty 1–1024, 800 gniazd — 
 | :--- | :--- |
 | `01 TELEMETRY` | Fazy skanu, postęp, przepustowość na żywo, ETA, log zdarzeń, zestawienie usług |
 | `02 DUMP` | Karty urządzeń i tabela portów: usługa (opis po najechaniu), **RYZYKO**, **WERYFIKACJA** |
-| `03 INVENTORY` | Wszystkie urządzenia z historii raportów; wyszukiwanie, filtry, szczegóły (historia IP, porty, pierwsze/ostatnie wykrycie); edycja nazwy, roli i notatki; eksport MD/CSV |
+| `03 INVENTORY` | Wszystkie urządzenia z historii raportów; wyszukiwanie, filtry, szczegóły (historia IP, porty, pierwsze/ostatnie wykrycie); **rozpoznane usługi z weryfikacji** (kolumna z wynikiem, datą i ryzykiem, przycisk „Zweryfikuj” / „↻”); edycja nazwy, roli i notatki; eksport MD/CSV. Na liście urządzeń `7 ✔3` = 7 otwartych portów, 3 zweryfikowane |
 | `04 TOPOLOGY` | Mapa sieci: gateway w centrum, grupy wg roli / producenta / podsieci; przeciąganie, zoom kółkiem, klik = szczegóły |
 | `05 DIFF` | Porównanie dowolnych dwóch raportów lub raportu z całą historią; 7 kategorii zmian; eksport MD |
 | `06 THREATS` | Audyt bezpieczeństwa bieżącego skanu lub raportu; filtr poziomu; zalecenia; eksport MD |
@@ -309,9 +309,37 @@ Wynik pojawia się przy porcie; kliknięcie otwiera szczegóły z surowymi wynik
 | 6000 „możliwy X11” — WYSOKIE | to serwer HTTP | ocena jak dla HTTP |
 | 8883 | MQTT po TLS 1.3, certyfikat producenta | INFO |
 
-Panel **DEEP_VERIFY** ustala reakcję po skanie na porty WYSOKIE/KRYTYCZNE:
-**RĘCZNIE** (tylko przyciski) · **PYTAJ** (okno z listą portów do zaznaczenia) · **AUTOMATYCZNIE** (weryfikacja od razu).
-Naraz działają maks. 3 weryfikacje; `nmap -sV` potrafi trwać 5–30 s na port. Raport JSON z GUI zawiera wynik weryfikacji (`verified`) i zaktualizowane ryzyko.
+Panel **DEEP_VERIFY** (lewy panel GUI) ustala, co dzieje się po zakończeniu skanu:
+
+| Ustawienie | Opcje |
+| :--- | :--- |
+| **po skanie** | **RĘCZNIE** — tylko przyciski · **PYTAJ** — okno z listą portów do zaznaczenia · **AUTOMATYCZNIE** — weryfikacja od razu |
+| **zakres** | **WYSOKIE+** — tylko porty z oceną WYSOKIE/KRYTYCZNE · **WSZYSTKIE PORTY** — każdy wykryty otwarty port |
+| **równolegle** | 1–8 weryfikacji naraz (domyślnie 3) |
+| narzędzia | `nmap -sV`, `openssl s_client` (włączane osobno; bez nich działają tylko sondy wbudowane) |
+
+Przyciski **ZWERYFIKUJ WSZYSTKIE (n)** / **TYLKO WYSOKIE+ (n)** uruchamiają weryfikację ręcznie dla portów jeszcze niesprawdzonych (po zakończeniu skanu). W tabeli portów stan to `◷ w kolejce` → `weryfikuję… Ns` → wynik; panel pokazuje licznik „w toku / w kolejce” z szacowanym czasem i przycisk **ANULUJ KOLEJKĘ** (przerywa też uruchomione procesy `nmap`/`openssl`). Nowy skan anuluje weryfikacje poprzedniego.
+
+Czas: z `nmap` ok. 5–30 s na port, bez `nmap` 2–6 s — np. 45 portów przy 3 naraz to kilka minut. Okno PYTAJ pokazuje szacunek dla zaznaczonych portów. Raport JSON z GUI zawiera wynik weryfikacji (`verified`) i zaktualizowane ryzyko.
+
+#### Zapis rozpoznanych usług w Inventory
+
+Każdy wynik weryfikacji jest **od razu zapisywany** w `reports/inventory_db.json` (sekcja `services`) — bez konieczności eksportu raportu i niezależnie od zamknięcia programu:
+
+- przypisanie do urządzenia po **adresie MAC** (lub po IP, gdy MAC nieznany), więc wynik zostaje przy urządzeniu także po zmianie IP;
+- zapisywane są: podsumowanie, usługa, produkt/wersja, nagłówek `Server`, wynik X11, certyfikat TLS (Subject, Issuer, ważność), użyte narzędzia, data weryfikacji i **ponownie oceniona lista zagrożeń**;
+- wynik nierozstrzygający („brak odpowiedzi”) **nie nadpisuje** wcześniejszego rozpoznania usługi — urządzenie mogło być chwilowo uśpione; nowa udana weryfikacja (`↻`) nadpisuje stary wynik;
+- port zweryfikowany przed zapisaniem skanu i tak pojawi się w Inventory (stan `hist`), a urządzenie znane tylko z weryfikacji — jako osobny wpis „znane tylko z weryfikacji usług”.
+
+Gdzie to widać:
+
+| Miejsce | Co pokazuje |
+| :--- | :--- |
+| GUI `03 INVENTORY` — lista | licznik zweryfikowanych portów, np. `7 ✔3` |
+| GUI `03 INVENTORY` — szczegóły urządzenia | kolumna weryfikacji: `✔ podsumowanie` + data; po najechaniu: usługa, produkt, TLS, X11, zagrożenia; ryzyko z weryfikacji zamiast oceny z numeru portu; przycisk „Zweryfikuj” (dla portów niesprawdzonych) / „↻” (ponowna weryfikacja — urządzenie musi być osiągalne) |
+| TUI `05:INV` — tabela portów | `✔ podsumowanie ⚠POZIOM │ banner` w kolumnie „WERYFIKACJA lub RTT │ BANNER” |
+
+TUI tylko wyświetla zapisane wyniki (weryfikację uruchamia się w GUI). Edycja nazw/ról/notatek w TUI zachowuje sekcję `services`. Starsze pliki `inventory_db.json` (bez tej sekcji) wczytują się bez zmian.
 
 ---
 
@@ -321,7 +349,7 @@ Naraz działają maks. 3 weryfikacje; `nmap -sV` potrafi trwać 5–30 s na port
 | :--- | :--- |
 | `./reports/scan_report_<czas>.json` | raporty skanów (źródło Inventory, mapy i Diff) |
 | `./reports/scan_report_<czas>.txt` | raporty tekstowe |
-| `./reports/inventory_db.json` | Twoje nazwy, role i notatki urządzeń |
+| `./reports/inventory_db.json` | Twoje nazwy, role i notatki urządzeń + zweryfikowane usługi (sekcja `services`) |
 | `./reports/network_inventory.{md,csv}` | eksport Inventory |
 | `./reports/diff_report_*.md`, `security_audit_*.md` | eksporty z GUI |
 | `~/.cache/async-scanner/` | pobrane bazy OUI i portów |
@@ -345,6 +373,8 @@ Naraz działają maks. 3 weryfikacje; `nmap -sV` potrafi trwać 5–30 s na port
 | Weryfikacja pokazuje „nmap — brak w systemie” | `sudo apt install nmap openssl` i uruchom GUI ponownie |
 | `cargo` zgłasza za starą wersję Rusta | `rustup update stable` (GUI wymaga 1.95+) |
 | Inventory / mapa / Diff są puste | zapisz skan jako **JSON** i sprawdź, czy uruchamiasz program z tego samego katalogu (lub ustaw ten sam `REPORTS_DIR`) |
+| Zweryfikowanej usługi nie widać w Inventory | wyniki trafiają do `inventory_db.json` w bieżącym `REPORTS_DIR` — sprawdź, czy GUI i TUI używają tego samego katalogu; w TUI naciśnij `U` (przeładuj) |
+| Weryfikacja pokazuje stary wynik | „brak odpowiedzi” celowo nie nadpisuje rozpoznanej usługi — gdy urządzenie jest osiągalne, użyj `↻` |
 | Po awarii terminal „zepsuty” | program przywraca terminal przy panice; gdyby nie — wpisz `reset` |
 
 ---
@@ -374,6 +404,9 @@ VERIFY_TARGETS="192.168.1.3:6000,192.168.1.3:8883" \
 
 # Zrzut ekranu GUI na danych przykładowych (nic nie skanuje); zakładki: dump, inventory, topology, diff, threats
 NETRUNNER_SCREENSHOT=/tmp/gui.png NETRUNNER_SCREENSHOT_TAB=dump ./target/release/netrunner-gui
+#   NETRUNNER_SCREENSHOT_SIZE=1440x1250  — rozmiar okna
+#   NETRUNNER_SCREENSHOT_PROMPT=1 [NETRUNNER_SCREENSHOT_SCOPE=all]  — okno pytania DEEP_VERIFY
+#   NETRUNNER_SCREENSHOT_DETAIL=1  — okno szczegółów weryfikacji
 ```
 
 Struktura:

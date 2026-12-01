@@ -1,8 +1,9 @@
 //! GUI głębokiej weryfikacji usług: przycisk przy porcie, okno szczegółów,
 //! tryb ręczny / z pytaniem / automatyczny po skanie.
 //!
-//! Weryfikacje działają w tle na runtime tokio (max `MAX_PARALLEL` naraz, bo nmap jest
-//! ciężki), a wyniki wracają kanałem — GUI nigdy nie czeka na proces zewnętrzny.
+//! Weryfikacje działają w tle na runtime tokio (domyślnie `DEFAULT_PARALLEL` naraz, bo nmap
+//! jest ciężki), a wyniki wracają kanałem — GUI nigdy nie czeka na proces zewnętrzny.
+//! Zakres po skanie: tylko porty WYSOKIE/KRYTYCZNE albo wszystkie wykryte porty.
 
 use super::*;
 use async_scanner::security::{assess_port, Finding, Severity};
@@ -10,9 +11,22 @@ use async_scanner::verify::{
     self as ver, Tools, Verification, VerifyOptions, VerifyStatus, X11Access,
 };
 use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::sync::Semaphore;
 
-const MAX_PARALLEL: usize = 3;
+const DEFAULT_PARALLEL: usize = 3;
+const MAX_PARALLEL: usize = 8;
+
+/// Które porty obejmuje weryfikacja po skanie (tryby PYTAJ / AUTOMATYCZNIE).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VerifyScope {
+    /// Tylko porty z oceną WYSOKIE lub KRYTYCZNE.
+    HighRisk,
+    /// Wszystkie wykryte otwarte porty.
+    All,
+}
+
+type PortKey = (Ipv4Addr, u16);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum VerifyMode {
@@ -40,15 +54,23 @@ pub(super) struct PromptItem {
 
 pub(super) struct VerifyUi {
     pub mode: VerifyMode,
+    pub scope: VerifyScope,
     pub tools: Tools,
     pub use_nmap: bool,
     pub use_openssl: bool,
-    pub pending: HashMap<(Ipv4Addr, u16), Instant>,
+    /// Liczba weryfikacji działających równocześnie.
+    pub parallel: usize,
+    /// Zlecone (w kolejce lub w toku) → moment zlecenia.
+    pub pending: HashMap<PortKey, Instant>,
+    /// Faktycznie wykonywane teraz (zdobyły miejsce w semaforze) → moment startu.
+    running: Arc<Mutex<HashMap<PortKey, Instant>>>,
+    handles: HashMap<PortKey, tokio::task::JoinHandle<()>>,
     tx: mpsc::UnboundedSender<Verification>,
     rx: mpsc::UnboundedReceiver<Verification>,
     sem: Arc<Semaphore>,
     pub prompt: Option<Vec<PromptItem>>,
-    pub detail: Option<(Ipv4Addr, u16)>,
+    prompt_scope: VerifyScope,
+    pub detail: Option<PortKey>,
 }
 
 impl VerifyUi {
@@ -56,16 +78,29 @@ impl VerifyUi {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             mode: VerifyMode::Ask,
+            scope: VerifyScope::HighRisk,
+            parallel: DEFAULT_PARALLEL,
+            running: Arc::new(Mutex::new(HashMap::new())),
+            handles: HashMap::new(),
+            prompt_scope: VerifyScope::HighRisk,
             use_nmap: tools.nmap,
             use_openssl: tools.openssl,
             tools,
             pending: HashMap::new(),
             tx,
             rx,
-            sem: Arc::new(Semaphore::new(MAX_PARALLEL)),
+            sem: Arc::new(Semaphore::new(DEFAULT_PARALLEL)),
             prompt: None,
             detail: None,
         }
+    }
+
+    fn is_running(&self, key: &PortKey) -> Option<Instant> {
+        self.running.lock().ok().and_then(|m| m.get(key).copied())
+    }
+
+    pub fn running_count(&self) -> usize {
+        self.running.lock().map(|m| m.len()).unwrap_or(0)
     }
 }
 
@@ -80,7 +115,7 @@ fn status_color(v: &Verification) -> Color32 {
 }
 
 impl GuiApp {
-    fn banner_of(&self, ip: Ipv4Addr, port: u16) -> Option<String> {
+    pub(super) fn banner_of(&self, ip: Ipv4Addr, port: u16) -> Option<String> {
         self.open_ports
             .iter()
             .find(|e| e.host == ip && e.port == port)
@@ -101,40 +136,137 @@ impl GuiApp {
     }
 
     pub(super) fn start_verify(&mut self, ip: Ipv4Addr, port: u16) {
+        self.enqueue_verify(ip, port, true);
+    }
+
+    fn verify_options(&self) -> VerifyOptions {
+        VerifyOptions {
+            use_nmap: self.vui.use_nmap && self.vui.tools.nmap,
+            use_openssl: self.vui.use_openssl && self.vui.tools.openssl,
+        }
+    }
+
+    fn tools_label(&self) -> String {
+        let o = self.verify_options();
+        let mut t = vec!["sondy wbudowane"];
+        if o.use_nmap {
+            t.push("nmap");
+        }
+        if o.use_openssl {
+            t.push("openssl");
+        }
+        t.join(" + ")
+    }
+
+    fn enqueue_verify(&mut self, ip: Ipv4Addr, port: u16, log: bool) {
         let key = (ip, port);
         if self.vui.pending.contains_key(&key) {
             return;
         }
         self.vui.pending.insert(key, Instant::now());
-        let opts = VerifyOptions {
-            use_nmap: self.vui.use_nmap && self.vui.tools.nmap,
-            use_openssl: self.vui.use_openssl && self.vui.tools.openssl,
-        };
-        let tools: Vec<&str> = [("nmap", opts.use_nmap), ("openssl", opts.use_openssl)]
-            .into_iter()
-            .filter_map(|(n, on)| on.then_some(n))
-            .collect();
-        self.push_log(
-            LogKind::Info,
-            format!(
-                "VERIFY   {ip}:{port} — start (sondy wbudowane{}{})",
-                if tools.is_empty() { "" } else { " + " },
-                tools.join(" + ")
-            ),
+        let opts = self.verify_options();
+        if log {
+            let tools = self.tools_label();
+            self.push_log(
+                LogKind::Info,
+                format!("VERIFY   {ip}:{port} — start ({tools})"),
+            );
+        }
+        let (tx, sem, running) = (
+            self.vui.tx.clone(),
+            Arc::clone(&self.vui.sem),
+            Arc::clone(&self.vui.running),
         );
-        let (tx, sem) = (self.vui.tx.clone(), Arc::clone(&self.vui.sem));
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let _permit = sem.acquire_owned().await;
+            if let Ok(mut m) = running.lock() {
+                m.insert(key, Instant::now());
+            }
             let v = ver::verify_port(ip, port, opts).await;
+            if let Ok(mut m) = running.lock() {
+                m.remove(&key);
+            }
             let _ = tx.send(v);
         });
+        self.vui.handles.insert(key, handle);
+    }
+
+    /// Zleca weryfikację wielu portów naraz — jeden wpis w logu zamiast setek.
+    pub(super) fn verify_many(&mut self, keys: Vec<PortKey>, reason: &str) {
+        let keys: Vec<PortKey> = keys
+            .into_iter()
+            .filter(|k| !self.vui.pending.contains_key(k))
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let msg = format!(
+            "VERIFY   {reason}: {} portów w kolejce ({}, {} naraz, szac. {})",
+            keys.len(),
+            self.tools_label(),
+            self.vui.parallel,
+            self.estimate(keys.len())
+        );
+        self.push_log(LogKind::Info, msg);
+        for (ip, port) in keys {
+            self.enqueue_verify(ip, port, false);
+        }
+    }
+
+    /// Przybliżony czas weryfikacji `n` portów przy bieżących ustawieniach.
+    fn estimate(&self, n: usize) -> String {
+        let per = if self.verify_options().use_nmap {
+            (5.0, 30.0)
+        } else {
+            (2.0, 6.0)
+        };
+        let p = self.vui.parallel.max(1) as f64;
+        let lo = (n as f64 * per.0 / p).ceil() as u64;
+        let hi = (n as f64 * per.1 / p).ceil() as u64;
+        let fmt = |s: u64| {
+            if s < 90 {
+                format!("{s} s")
+            } else {
+                format!("{} min", s.div_ceil(60))
+            }
+        };
+        format!("~{}–{}", fmt(lo), fmt(hi))
+    }
+
+    /// Przerywa wszystkie zlecone i trwające weryfikacje (zabija też procesy nmap/openssl).
+    pub(super) fn cancel_verify_queue(&mut self, log: bool) {
+        let n = self.vui.pending.len();
+        for (_, h) in self.vui.handles.drain() {
+            h.abort();
+        }
+        self.vui.pending.clear();
+        if let Ok(mut m) = self.vui.running.lock() {
+            m.clear();
+        }
+        if log && n > 0 {
+            self.push_log(LogKind::Warn, format!("VERIFY   anulowano {n} weryfikacji"));
+            self.notify(format!("VERIFY // anulowano {n} weryfikacji"), WARN_AMBER);
+        }
+    }
+
+    fn set_parallel(&mut self, n: usize) {
+        let n = n.clamp(1, MAX_PARALLEL);
+        if n != self.vui.parallel {
+            self.vui.parallel = n;
+            // nowy semafor obowiązuje dla kolejnych zleceń; trwające kończą się normalnie
+            self.vui.sem = Arc::new(Semaphore::new(n));
+        }
     }
 
     /// Odbiera zakończone weryfikacje (wywoływane co klatkę).
     pub(super) fn poll_verifications(&mut self) {
         while let Ok(v) = self.vui.rx.try_recv() {
             let key = (v.ip, v.port);
-            self.vui.pending.remove(&key);
+            self.vui.handles.remove(&key);
+            // wynik anulowanej weryfikacji lub z poprzedniego skanu — pomijamy
+            if self.vui.pending.remove(&key).is_none() {
+                continue;
+            }
             let banner = self.banner_of(v.ip, v.port);
             let before = assess_port(v.port, banner.as_deref())
                 .first()
@@ -159,25 +291,40 @@ impl GuiApp {
                 msg.clone(),
             );
             self.notify(msg, if escalated { ERR_RED } else { ACID_GREEN });
+            let findings = ver::reassess(v.port, banner.as_deref(), &v);
+            self.persist_verification(&v, &findings);
             self.verify_done.insert(key, v);
         }
     }
 
-    /// Porty z oceną ≥ WYSOKIE, jeszcze niezweryfikowane.
-    fn high_risk_unverified(&self) -> Vec<PromptItem> {
+    /// Niezweryfikowane (i niezlecone) porty bieżącego skanu w danym zakresie,
+    /// od najpoważniejszych.
+    fn verify_candidates(&self, scope: VerifyScope) -> Vec<PromptItem> {
         let mut v: Vec<PromptItem> = self
             .open_ports
             .iter()
-            .filter(|e| !self.verify_done.contains_key(&(e.host, e.port)))
+            .filter(|e| {
+                let k = (e.host, e.port);
+                !self.verify_done.contains_key(&k) && !self.vui.pending.contains_key(&k)
+            })
             .filter_map(|e| {
-                let f = assess_port(e.port, e.banner.as_deref())
-                    .into_iter()
-                    .next()?;
-                (f.severity >= Severity::High).then_some(PromptItem {
+                let top = assess_port(e.port, e.banner.as_deref()).into_iter().next();
+                let severity = top.as_ref().map(|f| f.severity).unwrap_or(Severity::Info);
+                if scope == VerifyScope::HighRisk && severity < Severity::High {
+                    return None;
+                }
+                let reason = match top {
+                    Some(f) => f.title,
+                    None => format!(
+                        "{} — brak reguły, usługa do potwierdzenia",
+                        self.port_db.service_name(e.port)
+                    ),
+                };
+                Some(PromptItem {
                     ip: e.host,
                     port: e.port,
-                    reason: f.title,
-                    severity: f.severity,
+                    reason,
+                    severity,
                     checked: true,
                 })
             })
@@ -191,27 +338,34 @@ impl GuiApp {
         v
     }
 
-    /// Reakcja na koniec skanu zgodnie z ustawionym trybem.
+    /// Reakcja na koniec skanu zgodnie z ustawionym trybem i zakresem.
     pub(super) fn after_scan_risk_check(&mut self) {
-        let list = self.high_risk_unverified();
+        let scope = self.vui.scope;
+        let list = self.verify_candidates(scope);
         if list.is_empty() {
             return;
         }
+        let what = match scope {
+            VerifyScope::HighRisk => "porty wysokiego ryzyka",
+            VerifyScope::All => "wszystkie wykryte porty",
+        };
         match self.vui.mode {
             VerifyMode::Manual => {}
             VerifyMode::Auto => {
-                self.push_log(
-                    LogKind::Warn,
+                let keys = list.iter().map(|i| (i.ip, i.port)).collect();
+                self.verify_many(keys, &format!("AUTO_VERIFY ({what})"));
+                self.notify(
                     format!(
-                        "AUTO_VERIFY // {} portów wysokiego ryzyka — weryfikuję",
+                        "AUTO_VERIFY // {} portów ({what}) — weryfikuję w tle",
                         list.len()
                     ),
+                    CYBER_YELLOW,
                 );
-                for it in list {
-                    self.start_verify(it.ip, it.port);
-                }
             }
-            VerifyMode::Ask => self.vui.prompt = Some(list),
+            VerifyMode::Ask => {
+                self.vui.prompt_scope = scope;
+                self.vui.prompt = Some(list);
+            }
         }
     }
 
@@ -219,16 +373,30 @@ impl GuiApp {
 
     pub(super) fn draw_verify_settings(&mut self, ui: &mut Ui) {
         neon_panel(ui, "DEEP_VERIFY", ERR_RED, |ui| {
-            ui.label(
-                RichText::new("po skanie, dla portów WYSOKIE/KRYTYCZNE:")
-                    .small()
-                    .color(DIM_VIOLET),
-            );
+            ui.label(RichText::new("po skanie:").small().color(DIM_VIOLET));
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.vui.mode, VerifyMode::Manual, "RĘCZNIE");
                 ui.selectable_value(&mut self.vui.mode, VerifyMode::Ask, "PYTAJ");
                 ui.selectable_value(&mut self.vui.mode, VerifyMode::Auto, "AUTOMATYCZNIE");
             });
+            ui.label(RichText::new("zakres:").small().color(DIM_VIOLET));
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.vui.scope, VerifyScope::HighRisk, "WYSOKIE+")
+                    .on_hover_text("tylko porty z oceną WYSOKIE lub KRYTYCZNE");
+                ui.selectable_value(&mut self.vui.scope, VerifyScope::All, "WSZYSTKIE PORTY")
+                    .on_hover_text("każdy wykryty otwarty port — dokładniej, ale dłużej");
+            });
+            let mut par = self.vui.parallel;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("RÓWNOLEGLE").color(DIM_VIOLET));
+                ui.add(
+                    egui::DragValue::new(&mut par)
+                        .range(1..=MAX_PARALLEL)
+                        .suffix(" naraz"),
+                )
+                .on_hover_text("ile weryfikacji naraz (nmap obciąża CPU i sieć)");
+            });
+            self.set_parallel(par);
             let tool_box =
                 |ui: &mut Ui, on: &mut bool, available: bool, label: &str, hint: &str| {
                     ui.add_enabled(available, egui::Checkbox::new(on, label))
@@ -264,24 +432,71 @@ impl GuiApp {
                     .small()
                     .color(GRID_DIM),
             );
+            ui.add_space(4.0);
+            let idle = !self.running();
+            let all = self.verify_candidates(VerifyScope::All).len();
+            let high = self.verify_candidates(VerifyScope::HighRisk).len();
+            let mut run: Option<VerifyScope> = None;
+            ui.horizontal_wrapped(|ui| {
+                if small_button(
+                    ui,
+                    &format!("ZWERYFIKUJ WSZYSTKIE ({all})"),
+                    NEON_CYAN,
+                    idle && all > 0,
+                ) {
+                    run = Some(VerifyScope::All);
+                }
+                if small_button(
+                    ui,
+                    &format!("TYLKO WYSOKIE+ ({high})"),
+                    ERR_RED,
+                    idle && high > 0,
+                ) {
+                    run = Some(VerifyScope::HighRisk);
+                }
+            });
+            if let Some(sc) = run {
+                let keys = self
+                    .verify_candidates(sc)
+                    .iter()
+                    .map(|i| (i.ip, i.port))
+                    .collect();
+                self.verify_many(keys, "ręcznie");
+            }
             if !self.vui.pending.is_empty() {
-                ui.label(
-                    RichText::new(format!("⟳ w toku: {}", self.vui.pending.len()))
+                let running = self.vui.running_count();
+                let queued = self.vui.pending.len().saturating_sub(running);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(12.0).color(CYBER_YELLOW));
+                    ui.label(
+                        RichText::new(format!(
+                            "w toku {running} · w kolejce {queued} · {}",
+                            self.estimate(queued + running)
+                        ))
                         .color(CYBER_YELLOW),
-                );
+                    );
+                });
+                if small_button(ui, "✖ ANULUJ KOLEJKĘ", WARN_AMBER, true) {
+                    self.cancel_verify_queue(true);
+                }
             }
         });
     }
 
     /// Komórka „WERYFIKACJA” w tabeli portów. Zwraca akcję do wykonania po rysowaniu.
     pub(super) fn verify_cell(&self, ui: &mut Ui, ip: Ipv4Addr, port: u16) -> Option<VerifyAction> {
-        if let Some(t0) = self.vui.pending.get(&(ip, port)) {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(12.0).color(CYBER_YELLOW));
-                ui.label(
-                    RichText::new(format!("weryfikuję… {}s", t0.elapsed().as_secs()))
-                        .color(CYBER_YELLOW),
-                );
+        if self.vui.pending.contains_key(&(ip, port)) {
+            ui.horizontal(|ui| match self.vui.is_running(&(ip, port)) {
+                Some(t0) => {
+                    ui.add(egui::Spinner::new().size(12.0).color(CYBER_YELLOW));
+                    ui.label(
+                        RichText::new(format!("weryfikuję… {}s", t0.elapsed().as_secs()))
+                            .color(CYBER_YELLOW),
+                    );
+                }
+                None => {
+                    ui.label(RichText::new("◷ w kolejce").color(DIM_VIOLET));
+                }
             });
             return None;
         }
@@ -328,6 +543,12 @@ impl GuiApp {
 
     /// Okno z pytaniem po skanie + okno szczegółów weryfikacji.
     pub(super) fn draw_verify_windows(&mut self, ctx: &egui::Context) {
+        let prompt_scope = self.vui.prompt_scope;
+        let parallel = self.vui.parallel;
+        let est_n: Vec<String> = (0..=self.vui.prompt.as_ref().map(|p| p.len()).unwrap_or(0))
+            .map(|n| self.estimate(n))
+            .collect();
+        let estimate = |n: usize| est_n.get(n).cloned().unwrap_or_default();
         if let Some(items) = self.vui.prompt.as_mut() {
             let mut decision: Option<bool> = None;
             let modal = egui::Modal::new(egui::Id::unique("verify_prompt"))
@@ -339,17 +560,41 @@ impl GuiApp {
                 )
                 .show(ctx, |ui| {
                     ui.set_width(620.0);
-                    ui.label(RichText::new("⚠ WYKRYTO PORTY WYSOKIEGO RYZYKA").size(18.0).color(ERR_RED).strong());
+                    let (title, question, note) = match prompt_scope {
+                        VerifyScope::HighRisk => (
+                            "⚠ WYKRYTO PORTY WYSOKIEGO RYZYKA".to_string(),
+                            "Czy uruchomić głęboką weryfikację, aby potwierdzić usługi?".to_string(),
+                            "Ocena „wysokie” wynika z numeru portu — weryfikacja sprawdzi, co naprawdę na nim działa i zaktualizuje poziom zagrożenia.",
+                        ),
+                        VerifyScope::All => (
+                            format!("◈ WYKRYTO {} OTWARTYCH PORTÓW", items.len()),
+                            "Czy uruchomić głęboką weryfikację wszystkich wykrytych portów?".to_string(),
+                            "Każdy port zostanie sprawdzony (banner, HTTP, TLS, X11, nmap, openssl), a ocena ryzyka — zaktualizowana. Odznacz porty, których nie chcesz sprawdzać.",
+                        ),
+                    };
+                    ui.label(RichText::new(title).size(18.0).color(ERR_RED).strong());
                     ui.add_space(4.0);
+                    ui.label(RichText::new(question).color(TEXT_LIGHT));
+                    ui.label(RichText::new(note).small().color(DIM_VIOLET));
+                    let n_checked = items.iter().filter(|i| i.checked).count();
                     ui.label(
-                        RichText::new("Czy uruchomić głęboką weryfikację, aby potwierdzić usługi?")
-                            .color(TEXT_LIGHT),
-                    );
-                    ui.label(
-                        RichText::new("Ocena „wysokie” wynika z numeru portu — weryfikacja sprawdzi, co naprawdę na nim działa i zaktualizuje poziom zagrożenia.")
+                        RichText::new(format!("szacowany czas: {} ({} naraz)", estimate(n_checked), parallel))
                             .small()
-                            .color(DIM_VIOLET),
+                            .color(CYBER_YELLOW),
                     );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("zaznacz wszystkie").clicked() {
+                            items.iter_mut().for_each(|i| i.checked = true);
+                        }
+                        if ui.small_button("odznacz wszystkie").clicked() {
+                            items.iter_mut().for_each(|i| i.checked = false);
+                        }
+                        if ui.small_button("tylko WYSOKIE+").clicked() {
+                            items
+                                .iter_mut()
+                                .for_each(|i| i.checked = i.severity >= Severity::High);
+                        }
+                    });
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for it in items.iter_mut() {
@@ -378,9 +623,12 @@ impl GuiApp {
             if let Some(go) = decision {
                 let items = self.vui.prompt.take().unwrap_or_default();
                 if go {
-                    for it in items.into_iter().filter(|i| i.checked) {
-                        self.start_verify(it.ip, it.port);
-                    }
+                    let keys = items
+                        .into_iter()
+                        .filter(|i| i.checked)
+                        .map(|i| (i.ip, i.port))
+                        .collect();
+                    self.verify_many(keys, "po skanie");
                 }
             }
         }

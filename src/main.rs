@@ -3130,6 +3130,30 @@ fn draw_inventory_view(f: &mut Frame, app: &App, area: Rect) {
                         Style::default().fg(DIM_VIOLET)
                     };
                     let banner = p.banner.as_deref().unwrap_or("—");
+                    // rozpoznana usługa z głębokiej weryfikacji (GUI) — zapisana w inventory_db.json
+                    let verified = p
+                        .verified
+                        .as_ref()
+                        .map(|v| {
+                            let risk = v
+                                .findings
+                                .first()
+                                .map(|f| format!(" ⚠{}", f.severity))
+                                .unwrap_or_default();
+                            format!("✔ {}{risk}", v.summary)
+                        })
+                        .or_else(|| p.verified_note.as_ref().map(|n| format!("✔ {n}")));
+                    let service = if p.service.is_empty() || p.service == "—" {
+                        app.port_db.service_name(p.port)
+                    } else {
+                        p.service.clone()
+                    };
+                    let detail = match &verified {
+                        Some(v) => Cell::from(format!("{v} │ {banner}"))
+                            .style(Style::default().fg(ACID_GREEN)),
+                        None => Cell::from(format!("{:.1}ms │ {}", p.latency_ms, banner))
+                            .style(Style::default().fg(TEXT_LIGHT)),
+                    };
 
                     Row::new(vec![
                         Cell::from(format!("{}", p.port)).style(
@@ -3138,9 +3162,8 @@ fn draw_inventory_view(f: &mut Frame, app: &App, area: Rect) {
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Cell::from(state_lbl).style(state_style),
-                        Cell::from(p.service.clone()).style(Style::default().fg(NEON_CYAN)),
-                        Cell::from(format!("{:.1}ms │ {}", p.latency_ms, banner))
-                            .style(Style::default().fg(TEXT_LIGHT)),
+                        Cell::from(service).style(Style::default().fg(NEON_CYAN)),
+                        detail,
                     ])
                 })
                 .collect()
@@ -3156,7 +3179,13 @@ fn draw_inventory_view(f: &mut Frame, app: &App, area: Rect) {
             ],
         )
         .header(
-            Row::new(vec!["PORT", "STAN", "USŁUGA", "RTT / BANNER"]).style(
+            Row::new(vec![
+                "PORT",
+                "STAN",
+                "USŁUGA",
+                "WERYFIKACJA lub RTT │ BANNER",
+            ])
+            .style(
                 Style::default()
                     .fg(NEON_MAGENTA)
                     .add_modifier(Modifier::BOLD),
