@@ -1,9 +1,32 @@
 [package]
 name = "async-scanner"
-version = "0.1.0"
+version = "0.3.1"
 edition = "2021"
+default-run = "async-scanner"
+
+[lib]
+name = "async_scanner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "async-scanner"
+path = "src/main.rs"
+
+[[bin]]
+name = "netrunner-gui"
+path = "src/bin/netrunner-gui.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:chrono"]
 
 [dependencies]
 crossterm = "0.28"
 ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "std"] }
