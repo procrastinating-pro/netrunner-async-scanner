@@ -1128,11 +1128,10 @@ impl eframe::App for GuiApp {
             }
         }
 
-        ctx.request_repaint_after(if self.running() || !self.vui.pending.is_empty() {
-            Duration::from_millis(33)
-        } else {
-            Duration::from_millis(120)
-        });
+        // Cały interfejs jest animowany (linia skanowania tła, radar topologii, glitch, kursor).
+        // request_repaint_after liczy czas dopiero po swapie (vsync), co daje nierówne klatki,
+        // więc odświeżamy ciągle w tempie vsync.
+        ctx.request_repaint();
     }
 }
 
