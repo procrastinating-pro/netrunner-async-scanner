@@ -21,6 +21,24 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 > **System:** Linux — **Debian 12+ / Ubuntu 22.04+** (testowane na Ubuntu 24.04 x86_64).
 > Inne systemy nie są obsługiwane: program korzysta z narzędzi linuksowych (`ip`, `ping` z iputils, `/proc/net/arp`).
 
+### Zrzuty ekranu
+
+**GUI — `netrunner-gui`**
+
+![GUI — telemetria skanu](docs/screenshots/gui-telemetry.png)
+
+| Dump — węzły i otwarte porty | Threats — ostrzeżenia bezpieczeństwa |
+| :---: | :---: |
+| ![GUI — dump](docs/screenshots/gui-dump.png) | ![GUI — threats](docs/screenshots/gui-threats.png) |
+
+**TUI — `async-scanner`**
+
+| F2 — telemetria skanu | F3 — wyniki |
+| :---: | :---: |
+| ![TUI — telemetria](docs/screenshots/tui-scan.png) | ![TUI — wyniki](docs/screenshots/tui-dump.png) |
+
+<sub>Zrzuty na danych przykładowych — adresy, MAC-i i bannery są fikcyjne.</sub>
+
 ---
 
 ## Spis treści
