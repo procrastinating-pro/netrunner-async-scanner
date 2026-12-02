@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Wyniki skanów i lokalna baza inwentarza (dane o sieci — nie commitować)
+/reports/
+scan_report_*.json
+inventory_db.json
+
+# Edytory / IDE
+.idea/
+.vscode/
+*.swp
+*~
+
+# System
+.DS_Store
+Thumbs.db
+
+# Zmienne środowiskowe / sekrety
+.env
+.env.*
