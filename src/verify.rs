@@ -419,6 +419,10 @@ async fn run_nmap(ip: Ipv4Addr, port: u16, log: &mut Vec<String>) -> Option<Nmap
         port.to_string(),
         "-oX".into(),
         "-".into(),
+        // nmap otwiera /dev/tty bezpośrednio (z pominięciem stdin) i wyłącza echo na czas
+        // skanu. Kilka równoległych procesów nadpisuje sobie nawzajem „oryginalne” ustawienia,
+        // przez co terminal zostaje bez echa po zamknięciu GUI.
+        "--noninteractive".into(),
     ];
     let mut scripts = Vec::new();
     if (6000..=6063).contains(&port) {
@@ -435,7 +439,13 @@ async fn run_nmap(ip: Ipv4Addr, port: u16, log: &mut Vec<String>) -> Option<Nmap
     log.push(format!("[nmap] nmap {}", args.join(" ")));
     let out = timeout(
         NMAP_TIMEOUT,
-        Command::new("nmap").args(&args).kill_on_drop(true).output(),
+        Command::new("nmap")
+            .args(&args)
+            // Osobna grupa procesów = nmap nie jest na pierwszym planie terminala i nie
+            // dotyka jego ustawień (zabezpieczenie na wypadek starszych wersji nmap).
+            .process_group(0)
+            .kill_on_drop(true)
+            .output(),
     )
     .await;
     match out {
