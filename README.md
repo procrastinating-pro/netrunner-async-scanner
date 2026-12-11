@@ -22,8 +22,8 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 | `async-scanner` | terminal (TUI, `ratatui`) | serwer, SSH, szybki skan |
 | `netrunner-gui` | okno (GUI, `egui`) | mapa sieci, porównania, weryfikacja usług |
 
-> **System:** Linux — **Debian 12+ / Ubuntu 22.04+** (testowane na Ubuntu 24.04 x86_64).
-> Inne systemy nie są obsługiwane: program korzysta z narzędzi linuksowych (`ip`, `ping` z iputils, `/proc/net/arp`).
+> **System:** Linux — **Debian 12+ / Ubuntu 22.04+** (testowane na Ubuntu 24.04 x86_64) oraz **Windows 10/11 x64** (wsparcie eksperymentalne).
+> Program korzysta z narzędzi systemowych: na Linuksie `ip`, `ping` z iputils, `/proc/net/arp`; na Windows `ping`, `arp` i PowerShell (wbudowane w system).
 
 ### Zrzuty ekranu
 
@@ -48,17 +48,18 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 ## Spis treści
 
 1. [Funkcje](#funkcje)
-2. [Instalacja (Debian / Ubuntu)](#instalacja-debian--ubuntu)
-3. [Pierwsze uruchomienie](#pierwsze-uruchomienie)
-4. [GUI — zakładki](#gui--zakładki)
-5. [TUI — sterowanie](#tui--sterowanie)
-6. [Bazy danych, ostrzeżenia i weryfikacja usług](#bazy-danych-ostrzeżenia-i-weryfikacja-usług)
-7. [Pliki i katalogi](#pliki-i-katalogi)
-8. [Rozwiązywanie problemów](#rozwiązywanie-problemów)
-9. [Ograniczenia](#ograniczenia)
-10. [Dla deweloperów](#dla-deweloperów)
-11. [Aktualizacja i odinstalowanie](#aktualizacja-i-odinstalowanie)
-12. [Uwaga prawna](#uwaga-prawna)
+2. [Gotowe pakiety (.deb / Windows)](#gotowe-pakiety-deb--windows)
+3. [Instalacja ze źródeł (Debian / Ubuntu)](#instalacja-ze-źródeł-debian--ubuntu)
+4. [Pierwsze uruchomienie](#pierwsze-uruchomienie)
+5. [GUI — zakładki](#gui--zakładki)
+6. [TUI — sterowanie](#tui--sterowanie)
+7. [Bazy danych, ostrzeżenia i weryfikacja usług](#bazy-danych-ostrzeżenia-i-weryfikacja-usług)
+8. [Pliki i katalogi](#pliki-i-katalogi)
+9. [Rozwiązywanie problemów](#rozwiązywanie-problemów)
+10. [Ograniczenia](#ograniczenia)
+11. [Dla deweloperów](#dla-deweloperów)
+12. [Aktualizacja i odinstalowanie](#aktualizacja-i-odinstalowanie)
+13. [Uwaga prawna](#uwaga-prawna)
 
 ---
 
@@ -75,7 +76,35 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 
 ---
 
-## Instalacja (Debian / Ubuntu)
+## Gotowe pakiety (.deb / Windows)
+
+Pakiety są w zakładce [Releases](https://github.com/procrastinating-pro/netrunner-async-scanner/releases) — nie trzeba instalować Rusta ani niczego kompilować.
+
+**Debian / Ubuntu (`netrunner-suite_<wersja>_amd64.deb`)**
+
+```bash
+sudo apt install ./netrunner-suite_*_amd64.deb
+```
+
+Instaluje `async-scanner` (TUI) i `netrunner-gui` (GUI) do `/usr/bin` oraz skrót **NETRUNNER // SUITE** w menu aplikacji (startuje w `~/netrunner`, tam trafiają raporty). `apt` dociąga wymagane `iproute2` i `iputils-ping` oraz zalecane `nmap`, `openssl`, `avahi-utils` i biblioteki GUI. Odinstalowanie: `sudo apt remove netrunner-suite`.
+
+**Windows 10/11 x64 (`netrunner-suite-<wersja>-windows-x64-setup.exe`)**
+
+Uruchom instalator. Domyślnie instaluje dla bieżącego użytkownika (bez uprawnień administratora), tworzy skróty w menu Start (GUI i wersja terminalowa) i opcjonalnie dodaje `async-scanner` do `PATH`. Raporty trafiają do `Dokumenty\NETRUNNER\reports`. Głęboka weryfikacja usług wymaga zainstalowanego [nmap](https://nmap.org/download.html) (i opcjonalnie OpenSSL) w `PATH`. Odinstalowanie: *Ustawienia → Aplikacje*.
+
+Na Windows nazwy hostów są rozwiązywane przez systemowy resolver (DNS, LLMNR, NetBIOS), a nie przez avahi.
+
+**Budowanie pakietów samodzielnie**
+
+```bash
+packaging/deb/build-deb.sh                 # → dist/netrunner-suite_<wersja>_amd64.deb
+```
+
+Instalator Windows buduje workflow GitHub Actions [`Pakiety`](.github/workflows/packages.yml) (ręcznie: *Actions → Pakiety → Run workflow*; po wypchnięciu tagu `v*` oba pakiety trafiają do Release). Na Windows lokalnie: `cargo build --release`, potem `iscc /DAppVersion=<wersja> packaging\windows\netrunner.iss` (Inno Setup 6).
+
+---
+
+## Instalacja ze źródeł (Debian / Ubuntu)
 
 ### 1. Pakiety systemowe
 
@@ -374,7 +403,7 @@ TUI tylko wyświetla zapisane wyniki (weryfikację uruchamia się w GUI). Edycja
 | `./reports/inventory_db.json` | Twoje nazwy, role i notatki urządzeń + zweryfikowane usługi (sekcja `services`) |
 | `./reports/network_inventory.{md,csv}` | eksport Inventory |
 | `./reports/diff_report_*.md`, `security_audit_*.md` | eksporty z GUI |
-| `~/.cache/async-scanner/` | pobrane bazy OUI i portów |
+| `~/.cache/async-scanner/` (Windows: `%LOCALAPPDATA%\async-scanner\`) | pobrane bazy OUI i portów |
 
 `./reports` jest względny wobec **katalogu, z którego uruchamiasz program**. Można go zmienić w polu `REPORTS_DIR` (także na ścieżkę bezwzględną, np. `/home/ja/netrunner/reports`).
 

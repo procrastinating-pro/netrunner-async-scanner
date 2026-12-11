@@ -21,3 +21,6 @@ Thumbs.db
 # Zmienne środowiskowe / sekrety
 .env
 .env.*
+
+# Pakiety instalacyjne (packaging/)
+/dist/

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Raporty trafiają do reports/ względem katalogu roboczego, więc GUI z menu aplikacji
+# startuje w stałym katalogu ~/netrunner.
+dir="${HOME:-/tmp}/netrunner"
+mkdir -p "$dir" && cd "$dir" || exit 1
+exec /usr/bin/netrunner-gui "$@"

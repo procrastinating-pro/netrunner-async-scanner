@@ -12,12 +12,12 @@
 //!
 //! Na podstawie wyniku ryzyko jest oceniane ponownie (`reassess`).
 
+use crate::engine::command;
 use crate::security::{assess_port, Finding, Severity};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -46,7 +46,7 @@ pub struct Tools {
 /// Sprawdza, które zewnętrzne narzędzia są dostępne w PATH.
 pub async fn detect_tools() -> Tools {
     async fn has(cmd: &str, arg: &str) -> bool {
-        Command::new(cmd)
+        command(cmd)
             .arg(arg)
             .kill_on_drop(true)
             .output()
@@ -408,6 +408,16 @@ fn parse_nmap_xml(xml: &str) -> NmapService {
     s
 }
 
+fn nmap_command(args: &[String]) -> tokio::process::Command {
+    let mut cmd = command("nmap");
+    cmd.args(args);
+    // Osobna grupa procesów = nmap nie jest na pierwszym planie terminala i nie
+    // dotyka jego ustawień (zabezpieczenie na wypadek starszych wersji nmap).
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
 async fn run_nmap(ip: Ipv4Addr, port: u16, log: &mut Vec<String>) -> Option<NmapService> {
     let mut args = vec![
         "-sV".to_string(),
@@ -439,13 +449,7 @@ async fn run_nmap(ip: Ipv4Addr, port: u16, log: &mut Vec<String>) -> Option<Nmap
     log.push(format!("[nmap] nmap {}", args.join(" ")));
     let out = timeout(
         NMAP_TIMEOUT,
-        Command::new("nmap")
-            .args(&args)
-            // Osobna grupa procesów = nmap nie jest na pierwszym planie terminala i nie
-            // dotyka jego ustawień (zabezpieczenie na wypadek starszych wersji nmap).
-            .process_group(0)
-            .kill_on_drop(true)
-            .output(),
+        nmap_command(&args).kill_on_drop(true).output(),
     )
     .await;
     match out {
@@ -514,7 +518,7 @@ async fn run_openssl(ip: Ipv4Addr, port: u16, log: &mut Vec<String>) -> Option<T
     log.push(format!("[openssl] openssl s_client -connect {target}"));
     let out = timeout(
         OPENSSL_TIMEOUT,
-        Command::new("openssl")
+        command("openssl")
             .args(["s_client", "-connect", &target])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)

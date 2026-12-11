@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NETRUNNER // SUITE
+Comment=Skaner sieci LAN
+Comment[en]=LAN network scanner
+Exec=/usr/lib/netrunner-suite/netrunner-gui-launcher
+Icon=network-wired
+Terminal=false
+Categories=Network;
+Keywords=scanner;network;lan;nmap;ports;

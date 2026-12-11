@@ -1,4 +1,5 @@
-//! Wspólny cache plików referencyjnych (OUI, porty) w `~/.cache/async-scanner/`.
+//! Wspólny cache plików referencyjnych (OUI, porty) w `~/.cache/async-scanner/`
+//! (na Windows: `%LOCALAPPDATA%\\async-scanner\\`).
 //!
 //! Każdy plik jest pobierany raz i odświeżany, gdy jest starszy niż `max_age`.
 //! Gdy sieć nie działa, używana jest ostatnia zapisana kopia (nawet przeterminowana).
@@ -12,6 +13,12 @@ pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 pub fn cache_dir() -> PathBuf {
     if let Ok(x) = std::env::var("XDG_CACHE_HOME") {
+        if !x.is_empty() {
+            return PathBuf::from(x).join("async-scanner");
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(x) = std::env::var("LOCALAPPDATA") {
         if !x.is_empty() {
             return PathBuf::from(x).join("async-scanner");
         }

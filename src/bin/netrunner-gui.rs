@@ -1,3 +1,5 @@
+// Na Windows GUI startuje bez dodatkowego okna konsoli.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! NETRUNNER // SUITE — natywny front-end okienkowy (egui/eframe).
 //!
 //! Korzysta z tego samego silnika co TUI (`async_scanner::engine`) i zapisuje raporty
@@ -95,7 +97,16 @@ fn column<R>(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> R) -> egui::I
 /// fontach egui. Gdy plików nie ma, GUI działa dalej na samych fontach domyślnych.
 fn install_fallback_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    for (name, path) in [
+    #[cfg(windows)]
+    let win_fonts = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()) + r"\Fonts\";
+    #[cfg(windows)]
+    let system_fonts = [
+        ("consolas", win_fonts.clone() + "consola.ttf"),
+        ("segoe-symbol", win_fonts.clone() + "seguisym.ttf"),
+        ("segoe-ui", win_fonts + "segoeui.ttf"),
+    ];
+    #[cfg(not(windows))]
+    let system_fonts = [
         (
             "dejavu-mono",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -108,7 +119,8 @@ fn install_fallback_fonts(ctx: &egui::Context) {
             "noto-mono",
             "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
         ),
-    ] {
+    ];
+    for (name, path) in system_fonts {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data

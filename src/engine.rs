@@ -3,6 +3,7 @@
 
 use crate::oui::OuiDatabase;
 use std::collections::{BTreeSet, HashMap};
+#[cfg(not(windows))]
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -13,6 +14,19 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+
+/// Tworzy proces zewnętrznego narzędzia. Na Windows bez okna konsoli — inaczej GUI
+/// migałoby setkami okien przy sweepie `ping`.
+pub fn command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Parametry jednego skanu, przygotowane przez front-end.
 #[derive(Clone, Debug)]
@@ -215,8 +229,9 @@ pub fn format_ports_summary(mode: PortRangeMode, custom_spec: &str) -> String {
     }
 }
 
+#[cfg(not(windows))]
 pub async fn detect_lan_subnets() -> Vec<InterfaceSubnet> {
-    let output = match Command::new("ip")
+    let output = match command("ip")
         .args(["-4", "-o", "addr", "show", "scope", "global"])
         .output()
         .await
@@ -241,6 +256,39 @@ pub async fn detect_lan_subnets() -> Vec<InterfaceSubnet> {
         }
     }
     result
+}
+
+/// Windows: adresy IPv4 interfejsów z `Get-NetIPAddress` (bez loopbacka i APIPA).
+#[cfg(windows)]
+pub async fn detect_lan_subnets() -> Vec<InterfaceSubnet> {
+    const PS: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+        Get-NetIPAddress -AddressFamily IPv4 | \
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | \
+        ForEach-Object { \"$($_.InterfaceAlias)|$($_.IPAddress)|$($_.PrefixLength)\" }";
+    let output = match command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", PS])
+        .kill_on_drop(true)
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(_) => return vec![],
+    };
+    parse_windows_subnets(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parsuje linie `alias|ip|prefiks` (wyjście `detect_lan_subnets` na Windows).
+pub fn parse_windows_subnets(stdout: &str) -> Vec<InterfaceSubnet> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut it = line.trim().rsplitn(3, '|');
+            let prefix = it.next()?.trim().parse::<u8>().ok()?;
+            let ip = it.next()?.trim().parse::<Ipv4Addr>().ok()?;
+            let iface = it.next()?.trim().to_string();
+            (prefix <= 32).then_some(InterfaceSubnet { iface, ip, prefix })
+        })
+        .collect()
 }
 
 pub fn subnet_ips(ip: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
@@ -299,8 +347,9 @@ pub fn adaptive_port_timeout(rtt: Option<Duration>, user_timeout: Duration) -> D
     }
 }
 
+#[cfg(not(windows))]
 pub async fn ping_host(ip: Ipv4Addr) -> Option<Duration> {
-    let out = Command::new("ping")
+    let out = command("ping")
         .args(["-n", "-c", "1", "-W", "1", &ip.to_string()])
         .kill_on_drop(true)
         .output()
@@ -311,6 +360,42 @@ pub async fn ping_host(ip: Ipv4Addr) -> Option<Duration> {
     }
     // Host odpowiedział — nawet jeśli nie da się sparsować czasu, jest aktywny.
     Some(parse_ping_rtt(&String::from_utf8_lossy(&out.stdout)).unwrap_or(Duration::ZERO))
+}
+
+/// Windows: `ping` kończy się kodem 0 także przy „Destination host unreachable”,
+/// więc o odpowiedzi świadczy dopiero `TTL=` w wyjściu (niezależne od języka systemu).
+#[cfg(windows)]
+pub async fn ping_host(ip: Ipv4Addr) -> Option<Duration> {
+    let out = command("ping")
+        .args(["-n", "1", "-w", "1000", &ip.to_string()])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let reply = text
+        .lines()
+        .find(|l| l.to_ascii_uppercase().contains("TTL="))?;
+    Some(parse_windows_ping_rtt(reply).unwrap_or(Duration::ZERO))
+}
+
+/// RTT z linii odpowiedzi `ping` na Windows, w dowolnym języku: `time=3ms`, `czas<1ms`, …
+pub fn parse_windows_ping_rtt(line: &str) -> Option<Duration> {
+    let b = line.as_bytes();
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'=' && c != b'<' {
+            continue;
+        }
+        let digits: String = line[i + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if !digits.is_empty() && line[i + 1 + digits.len()..].starts_with("ms") {
+            let ms: u64 = digits.parse().ok()?;
+            return Some(Duration::from_millis(ms));
+        }
+    }
+    None
 }
 
 /// Sweep ICMP z ograniczoną równoległością. Wyniki odbierane w kolejności ukończenia,
@@ -361,11 +446,12 @@ pub async fn run_with_timeout(cmd: &mut Command, limit: Duration) -> Option<std:
     }
 }
 
+#[cfg(not(windows))]
 pub async fn resolve_hostname(ip: Ipv4Addr) -> Option<String> {
     let ip_s = ip.to_string();
 
     if let Some(out) = run_with_timeout(
-        Command::new("avahi-resolve-address").args(["-4", &ip_s]),
+        command("avahi-resolve-address").args(["-4", &ip_s]),
         AVAHI_TIMEOUT,
     )
     .await
@@ -379,11 +465,8 @@ pub async fn resolve_hostname(ip: Ipv4Addr) -> Option<String> {
         }
     }
 
-    if let Some(out) = run_with_timeout(
-        Command::new("getent").args(["hosts", &ip_s]),
-        GETENT_TIMEOUT,
-    )
-    .await
+    if let Some(out) =
+        run_with_timeout(command("getent").args(["hosts", &ip_s]), GETENT_TIMEOUT).await
     {
         let text = String::from_utf8_lossy(&out.stdout);
         let mut cols = text.split_whitespace();
@@ -397,6 +480,35 @@ pub async fn resolve_hostname(ip: Ipv4Addr) -> Option<String> {
     }
 
     None
+}
+
+/// Windows: `ping -a` rozwiązuje nazwę przez DNS, LLMNR, mDNS i NetBIOS i wypisuje ją
+/// w pierwszej linii jako `nazwa [adres]` (format wspólny dla wszystkich języków).
+#[cfg(windows)]
+pub async fn resolve_hostname(ip: Ipv4Addr) -> Option<String> {
+    let ip_s = ip.to_string();
+    let out = timeout(
+        Duration::from_millis(3000),
+        command("ping")
+            .args(["-a", "-n", "1", "-w", "500", &ip_s])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    parse_windows_ping_name(&String::from_utf8_lossy(&out.stdout), &ip_s)
+}
+
+pub fn parse_windows_ping_name(stdout: &str, ip_s: &str) -> Option<String> {
+    let marker = format!("[{ip_s}]");
+    let line = stdout.lines().find(|l| l.contains(&marker))?;
+    let before = line[..line.find(&marker)?].trim_end();
+    let name = before
+        .rsplit(char::is_whitespace)
+        .next()?
+        .trim_end_matches('.');
+    (!name.is_empty() && name != ip_s).then(|| name.to_string())
 }
 
 pub fn normalize_mac(raw: &str) -> Option<String> {
@@ -417,10 +529,11 @@ pub fn normalize_mac(raw: &str) -> Option<String> {
     Some(clean)
 }
 
+#[cfg(not(windows))]
 pub async fn lookup_mac_table() -> HashMap<Ipv4Addr, String> {
     let mut map = HashMap::new();
 
-    if let Ok(output) = Command::new("ip")
+    if let Ok(output) = command("ip")
         .args(["-4", "neigh", "show"])
         .kill_on_drop(true)
         .output()
@@ -459,6 +572,29 @@ pub async fn lookup_mac_table() -> HashMap<Ipv4Addr, String> {
         }
     }
 
+    map
+}
+
+/// Windows: tablica ARP z `arp -a` (kolumny: adres IP, adres fizyczny, typ).
+#[cfg(windows)]
+pub async fn lookup_mac_table() -> HashMap<Ipv4Addr, String> {
+    match command("arp").arg("-a").kill_on_drop(true).output().await {
+        Ok(out) => parse_windows_arp(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => HashMap::new(),
+    }
+}
+
+pub fn parse_windows_arp(stdout: &str) -> HashMap<Ipv4Addr, String> {
+    let mut map = HashMap::new();
+    for line in stdout.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(ip), Some(mac)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        if let (Ok(ip), Some(mac)) = (ip.parse::<Ipv4Addr>(), normalize_mac(mac)) {
+            map.entry(ip).or_insert(mac);
+        }
+    }
     map
 }
 
@@ -819,5 +955,40 @@ mod tests {
         handle.abort();
         let res = timeout(Duration::from_millis(500), handle).await;
         assert!(matches!(res, Ok(Err(e)) if e.is_cancelled()));
+    }
+
+    #[test]
+    fn windows_parsers() {
+        let subnets = parse_windows_subnets(
+            "Wi-Fi|192.168.1.23|24\r\nPołączenie | lokalne|10.0.0.5|16\r\nśmieci\r\n",
+        );
+        assert_eq!(subnets.len(), 2);
+        assert_eq!(subnets[0].iface, "Wi-Fi");
+        assert_eq!(subnets[1].iface, "Połączenie | lokalne");
+        assert_eq!(subnets[1].prefix, 16);
+
+        assert_eq!(
+            parse_windows_ping_rtt("Reply from 192.168.1.1: bytes=32 time=3ms TTL=64"),
+            Some(Duration::from_millis(3))
+        );
+        assert_eq!(
+            parse_windows_ping_rtt("Odpowiedź z 192.168.1.1: bajtów=32 czas<1ms TTL=64"),
+            Some(Duration::from_millis(1))
+        );
+
+        let ping_a = "\r\nPinging router.lan [192.168.1.1] with 32 bytes of data:\r\n";
+        assert_eq!(
+            parse_windows_ping_name(ping_a, "192.168.1.1").as_deref(),
+            Some("router.lan")
+        );
+        assert_eq!(
+            parse_windows_ping_name("Pinging 192.168.1.9 with 32 bytes", "192.168.1.9"),
+            None
+        );
+
+        let arp = "\r\nInterface: 192.168.1.23 --- 0x7\r\n  Internet Address      Physical Address      Type\r\n  192.168.1.1           aa-bb-cc-dd-ee-01     dynamic\r\n  192.168.1.255         ff-ff-ff-ff-ff-ff     static\r\n";
+        let map = parse_windows_arp(arp);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[&"192.168.1.1".parse().unwrap()], "AA:BB:CC:DD:EE:01");
     }
 }
