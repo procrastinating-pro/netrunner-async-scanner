@@ -11,6 +11,13 @@
 
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/procrastinating-pro)
 
+## ⬇ Pobierz
+
+| System | Instalator | Jak zainstalować |
+| :--- | :--- | :--- |
+| **Windows 10/11** | [**NETRUNNER-Windows-Setup.exe**](https://github.com/procrastinating-pro/netrunner-async-scanner/raw/main/NETRUNNER-Windows-Setup.exe) | kliknij dwukrotnie pobrany plik |
+| **Debian / Ubuntu** | [**NETRUNNER-Linux.deb**](https://github.com/procrastinating-pro/netrunner-async-scanner/raw/main/NETRUNNER-Linux.deb) | kliknij dwukrotnie pobrany plik albo `sudo apt install ./NETRUNNER-Linux.deb` |
+
 > 💖 **Wsparcie projektu:** jeśli NETRUNNER Ci się przydaje, możesz wesprzeć rozwój przez [GitHub Sponsors](https://github.com/sponsors/procrastinating-pro).
 
 Asynchroniczny skaner sieci lokalnej napisany w **Rust**: wykrywa urządzenia w LAN, skanuje porty TCP, rozpoznaje producentów (MAC/OUI) i usługi, ostrzega przed ryzykownymi usługami, prowadzi ewidencję urządzeń, rysuje mapę sieci i porównuje skany w czasie.
@@ -78,17 +85,17 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 
 ## Gotowe pakiety (.deb / Windows)
 
-Pakiety są w zakładce [Releases](https://github.com/procrastinating-pro/netrunner-async-scanner/releases) — nie trzeba instalować Rusta ani niczego kompilować.
+Najnowsze instalatory leżą w katalogu głównym repozytorium (linki w sekcji [Pobierz](#-pobierz)); wszystkie wersje są w zakładce [Releases](https://github.com/procrastinating-pro/netrunner-async-scanner/releases). Nie trzeba instalować Rusta ani niczego kompilować.
 
-**Debian / Ubuntu (`netrunner-suite_<wersja>_amd64.deb`)**
+**Debian / Ubuntu (`NETRUNNER-Linux.deb`)**
 
 ```bash
-sudo apt install ./netrunner-suite_*_amd64.deb
+sudo apt install ./NETRUNNER-Linux.deb
 ```
 
 Instaluje `async-scanner` (TUI) i `netrunner-gui` (GUI) do `/usr/bin` oraz skrót **NETRUNNER // SUITE** w menu aplikacji (startuje w `~/netrunner`, tam trafiają raporty). `apt` dociąga wymagane `iproute2` i `iputils-ping` oraz zalecane `nmap`, `openssl`, `avahi-utils` i biblioteki GUI. Odinstalowanie: `sudo apt remove netrunner-suite`.
 
-**Windows 10/11 x64 (`netrunner-suite-<wersja>-windows-x64-setup.exe`)**
+**Windows 10/11 x64 (`NETRUNNER-Windows-Setup.exe`)**
 
 Kliknij dwukrotnie instalator — bez kreatora i bez pytań o uprawnienia administratora. Instaluje dla bieżącego użytkownika, tworzy skróty w menu Start (GUI i wersja terminalowa) i na pulpicie, dodaje `async-scanner` do `PATH` i od razu uruchamia GUI. Przy pierwszym uruchomieniu Windows SmartScreen może pokazać ostrzeżenie (instalator nie jest podpisany cyfrowo): *Więcej informacji → Uruchom mimo to*. Raporty trafiają do `Dokumenty\NETRUNNER\reports`. Głęboka weryfikacja usług wymaga zainstalowanego [nmap](https://nmap.org/download.html) (i opcjonalnie OpenSSL) w `PATH`. Odinstalowanie: *Ustawienia → Aplikacje*.
 
@@ -100,7 +107,7 @@ Na Windows nazwy hostów są rozwiązywane przez systemowy resolver (DNS, LLMNR,
 packaging/deb/build-deb.sh                 # → dist/netrunner-suite_<wersja>_amd64.deb
 ```
 
-Instalator Windows buduje workflow GitHub Actions [`Pakiety`](.github/workflows/packages.yml) (ręcznie: *Actions → Pakiety → Run workflow*; po wypchnięciu tagu `v*` oba pakiety trafiają do Release). Na Windows lokalnie: `cargo build --release`, potem `iscc /DAppVersion=<wersja> packaging\windows\netrunner.iss` (Inno Setup 6).
+Instalator Windows buduje workflow GitHub Actions [`Pakiety`](.github/workflows/packages.yml) (ręcznie: *Actions → Pakiety → Run workflow*; po wypchnięciu tagu `v*` oba pakiety trafiają do Release i do katalogu głównego repo). Na Windows lokalnie: `cargo build --release`, potem `iscc /DAppVersion=<wersja> packaging\windows\netrunner.iss` (Inno Setup 6).
 
 ---
 
