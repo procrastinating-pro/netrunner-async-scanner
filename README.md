@@ -9,6 +9,10 @@
         // ASYNC LAN RECON, INVENTORY & TOPOLOGY //
 ```
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/procrastinating-pro)
+
+> 💖 **Wsparcie projektu:** jeśli NETRUNNER Ci się przydaje, możesz wesprzeć rozwój przez [GitHub Sponsors](https://github.com/sponsors/procrastinating-pro).
+
 Asynchroniczny skaner sieci lokalnej napisany w **Rust**: wykrywa urządzenia w LAN, skanuje porty TCP, rozpoznaje producentów (MAC/OUI) i usługi, ostrzega przed ryzykownymi usługami, prowadzi ewidencję urządzeń, rysuje mapę sieci i porównuje skany w czasie.
 
 Dwa interfejsy, jeden silnik i wspólne raporty:
@@ -54,8 +58,7 @@ Dwa interfejsy, jeden silnik i wspólne raporty:
 9. [Ograniczenia](#ograniczenia)
 10. [Dla deweloperów](#dla-deweloperów)
 11. [Aktualizacja i odinstalowanie](#aktualizacja-i-odinstalowanie)
-12. [Wsparcie projektu](#wsparcie-projektu)
-13. [Uwaga prawna](#uwaga-prawna)
+12. [Uwaga prawna](#uwaga-prawna)
 
 ---
 
@@ -462,16 +465,6 @@ rm -rf ~/.cache/async-scanner
 rm -f ~/.local/share/applications/netrunner-gui.desktop
 # raporty (./reports) usuń ręcznie, jeśli nie są potrzebne
 ```
-
----
-
-## Wsparcie projektu
-
-Jeśli NETRUNNER Ci się przydaje, możesz wesprzeć rozwój przez **GitHub Sponsors**:
-
-[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/procrastinating-pro)
-
-➜ <https://github.com/sponsors/procrastinating-pro>
 
 ---
 
