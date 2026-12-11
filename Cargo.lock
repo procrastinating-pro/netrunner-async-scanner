@@ -106,7 +106,7 @@ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
 name = "async-scanner"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "crossterm",

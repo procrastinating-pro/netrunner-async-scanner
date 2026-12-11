@@ -3,6 +3,9 @@
 ; Kompilacja (z katalogu głównego repozytorium, po `cargo build --release`):
 ;   iscc /DAppVersion=0.3.1 packaging\windows\netrunner.iss
 ; Wynik: dist\netrunner-suite-<wersja>-windows-x64-setup.exe
+;
+; Instalacja jednym kliknięciem: bez stron kreatora, bez UAC (dla bieżącego użytkownika),
+; skróty i PATH tworzone zawsze, po instalacji GUI startuje samo.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -22,8 +25,12 @@ AppPublisherURL=https://github.com/procrastinating-pro/netrunner-async-scanner
 AppSupportURL=https://github.com/procrastinating-pro/netrunner-async-scanner/issues
 DefaultDirName={autopf}\NETRUNNER
 DefaultGroupName=NETRUNNER
+DisableWelcomePage=yes
+DisableDirPage=yes
 DisableProgramGroupPage=yes
-LicenseFile=..\..\LICENSE
+DisableReadyPage=yes
+DisableFinishedPage=yes
+ShowLanguageDialog=no
 OutputDir=..\..\dist
 OutputBaseFilename=netrunner-suite-{#AppVersion}-windows-x64-setup
 Compression=lzma2/max
@@ -31,9 +38,8 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-; Domyślnie instalacja dla bieżącego użytkownika (bez UAC); w oknie można wybrać „dla wszystkich”.
+; Instalacja dla bieżącego użytkownika — bez okna UAC.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ChangesEnvironment=yes
 UninstallDisplayIcon={app}\netrunner-gui.exe
 UninstallDisplayName={#AppName}
@@ -43,16 +49,8 @@ Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-polish.AddToPath=Dodaj async-scanner (wersja terminalowa) do zmiennej PATH
-english.AddToPath=Add async-scanner (terminal version) to PATH
 polish.TuiShortcut=NETRUNNER (terminal)
 english.TuiShortcut=NETRUNNER (terminal)
-polish.OtherTasks=Inne:
-english.OtherTasks=Other:
-
-[Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:OtherTasks}"
 
 [Dirs]
 ; Katalog roboczy skrótów: tu trafiają raporty (reports\) i baza inwentarza.
@@ -68,10 +66,10 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\{#AppName}"; Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"
 Name: "{group}\{cm:TuiShortcut}"; Filename: "{app}\async-scanner.exe"; WorkingDir: "{userdocs}\NETRUNNER"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"
 
 [Run]
-Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"; Flags: nowait skipifsilent
 
 [Code]
 const
@@ -125,7 +123,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+  if CurStep = ssPostInstall then
     AddToPath(ExpandConstant('{app}'));
 end;
 

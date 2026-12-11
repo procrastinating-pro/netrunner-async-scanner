@@ -90,7 +90,7 @@ Instaluje `async-scanner` (TUI) i `netrunner-gui` (GUI) do `/usr/bin` oraz skró
 
 **Windows 10/11 x64 (`netrunner-suite-<wersja>-windows-x64-setup.exe`)**
 
-Uruchom instalator. Domyślnie instaluje dla bieżącego użytkownika (bez uprawnień administratora), tworzy skróty w menu Start (GUI i wersja terminalowa) i opcjonalnie dodaje `async-scanner` do `PATH`. Raporty trafiają do `Dokumenty\NETRUNNER\reports`. Głęboka weryfikacja usług wymaga zainstalowanego [nmap](https://nmap.org/download.html) (i opcjonalnie OpenSSL) w `PATH`. Odinstalowanie: *Ustawienia → Aplikacje*.
+Kliknij dwukrotnie instalator — bez kreatora i bez pytań o uprawnienia administratora. Instaluje dla bieżącego użytkownika, tworzy skróty w menu Start (GUI i wersja terminalowa) i na pulpicie, dodaje `async-scanner` do `PATH` i od razu uruchamia GUI. Przy pierwszym uruchomieniu Windows SmartScreen może pokazać ostrzeżenie (instalator nie jest podpisany cyfrowo): *Więcej informacji → Uruchom mimo to*. Raporty trafiają do `Dokumenty\NETRUNNER\reports`. Głęboka weryfikacja usług wymaga zainstalowanego [nmap](https://nmap.org/download.html) (i opcjonalnie OpenSSL) w `PATH`. Odinstalowanie: *Ustawienia → Aplikacje*.
 
 Na Windows nazwy hostów są rozwiązywane przez systemowy resolver (DNS, LLMNR, NetBIOS), a nie przez avahi.
 
