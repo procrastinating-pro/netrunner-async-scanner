@@ -8,7 +8,8 @@
 //!    wykrycie TLS, natywny handshake X11 (czy serwer wpuszcza bez autoryzacji),
 //!    wykrycie „tcpwrapped” (połączenie przyjęte i od razu zamknięte bez danych);
 //! 2. `nmap -sV` (+ `--script x11-access` dla 6000–6063, `ssl-cert` dla TLS), jeśli dostępny;
-//! 3. `openssl s_client` — Subject/Issuer/ważność certyfikatu dla usług szyfrowanych.
+//! 3. `openssl s_client` — Subject/Issuer/ważność certyfikatu dla usług szyfrowanych;
+//!    gdy go brak (np. na Windows) albo zawiedzie — natywny handshake TLS (rustls).
 //!
 //! Na podstawie wyniku ryzyko jest oceniane ponownie (`reassess`).
 
@@ -25,6 +26,7 @@ const PASSIVE_WAIT: Duration = Duration::from_millis(1500);
 const PROBE_WAIT: Duration = Duration::from_millis(2000);
 const NMAP_TIMEOUT: Duration = Duration::from_secs(90);
 const OPENSSL_TIMEOUT: Duration = Duration::from_secs(10);
+const NATIVE_TLS_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Porty, na których domyślnie oczekujemy TLS od pierwszego bajtu.
 const TLS_PORTS: &[u16] = &[
@@ -54,7 +56,8 @@ pub async fn detect_tools() -> Tools {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-    let (nmap, openssl) = tokio::join!(has("nmap", "--version"), has("openssl", "version"));
+    let nmap_cmd = nmap_program();
+    let (nmap, openssl) = tokio::join!(has(&nmap_cmd, "--version"), has("openssl", "version"));
     Tools { nmap, openssl }
 }
 
@@ -408,8 +411,23 @@ fn parse_nmap_xml(xml: &str) -> NmapService {
     s
 }
 
+/// Ścieżka do nmap. Na Windows instalator Nmap dopisuje się do PATH dopiero w nowych
+/// procesach, więc najpierw sprawdzamy jego standardowy katalog.
+pub fn nmap_program() -> String {
+    #[cfg(windows)]
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(dir) = std::env::var(var) {
+            let p = std::path::Path::new(&dir).join("Nmap").join("nmap.exe");
+            if p.is_file() {
+                return p.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "nmap".to_string()
+}
+
 fn nmap_command(args: &[String]) -> tokio::process::Command {
-    let mut cmd = command("nmap");
+    let mut cmd = command(&nmap_program());
     cmd.args(args);
     // Osobna grupa procesów = nmap nie jest na pierwszym planie terminala i nie
     // dotyka jego ustawień (zabezpieczenie na wypadek starszych wersji nmap).
@@ -648,9 +666,15 @@ pub async fn verify_port(ip: Ipv4Addr, port: u16, opts: VerifyOptions) -> Verifi
     }
 
     let tls_candidate = native.looks_tls || nmap_ssl || TLS_PORTS.contains(&port);
-    if opts.use_openssl && tls_candidate && v.status != VerifyStatus::TcpWrapped {
-        v.tools.push("openssl");
-        v.tls = run_openssl(ip, port, &mut v.log).await;
+    if tls_candidate && v.status != VerifyStatus::TcpWrapped {
+        if opts.use_openssl {
+            v.tools.push("openssl");
+            v.tls = run_openssl(ip, port, &mut v.log).await;
+        }
+        if v.tls.is_none() {
+            v.tools.push("native:tls");
+            v.tls = run_native_tls(ip, port, &mut v.log).await;
+        }
         if v.tls.is_some() && v.service.is_none() {
             v.service = Some("ssl/unknown".into());
         }
@@ -665,6 +689,123 @@ pub async fn verify_port(ip: Ipv4Addr, port: u16, opts: VerifyOptions) -> Verifi
     }
     v.took = start.elapsed();
     v
+}
+
+/// Weryfikator przyjmujący każdy certyfikat: celem jest odczytanie certyfikatu usługi,
+/// a nie ustanowienie zaufanego połączenia (urządzenia w LAN mają zwykle self-signed).
+#[derive(Debug)]
+struct AcceptAnyCert(Vec<rustls::SignatureScheme>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.clone()
+    }
+}
+
+fn native_tls_connector() -> tokio_rustls::TlsConnector {
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let schemes = provider
+        .signature_verification_algorithms
+        .supported_schemes();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls: domyślne wersje TLS")
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(AcceptAnyCert(schemes)))
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+}
+
+/// Odczytuje certyfikat serwera własnym handshake'iem TLS 1.2/1.3 — bez zewnętrznych narzędzi.
+async fn run_native_tls(ip: Ipv4Addr, port: u16, log: &mut Vec<String>) -> Option<TlsInfo> {
+    let connector = native_tls_connector();
+    let server = rustls::pki_types::ServerName::from(std::net::IpAddr::V4(ip));
+    let res = timeout(NATIVE_TLS_TIMEOUT, async {
+        let tcp = TcpStream::connect(SocketAddr::from((ip, port))).await?;
+        connector.connect(server, tcp).await
+    })
+    .await;
+    let stream = match res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            log.push(format!("[native:tls] handshake nieudany: {e}"));
+            return None;
+        }
+        Err(_) => {
+            log.push("[native:tls] przekroczono limit czasu".into());
+            return None;
+        }
+    };
+    let (_, conn) = stream.get_ref();
+    let protocol = match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3".to_string(),
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2".to_string(),
+        Some(other) => format!("{other:?}"),
+        None => String::new(),
+    };
+    let Some(der) = conn.peer_certificates().and_then(|c| c.first()) else {
+        log.push("[native:tls] serwer nie przesłał certyfikatu".into());
+        return None;
+    };
+    let t = match tls_info_from_der(der.as_ref(), protocol) {
+        Some(t) => t,
+        None => {
+            log.push("[native:tls] nie udało się odczytać certyfikatu".into());
+            return None;
+        }
+    };
+    log.push(format!(
+        "[native:tls] Subject: {} | Issuer: {} | ważny do: {} | {}{}",
+        t.subject,
+        t.issuer,
+        t.not_after,
+        t.protocol,
+        if t.self_signed { " | SELF-SIGNED" } else { "" }
+    ));
+    Some(t)
+}
+
+/// Subject/Issuer/ważność z certyfikatu X.509 w DER (formatowanie zbliżone do `openssl`).
+pub fn tls_info_from_der(der: &[u8], protocol: String) -> Option<TlsInfo> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
+    let subject = cert.subject().to_string();
+    let issuer = cert.issuer().to_string();
+    Some(TlsInfo {
+        self_signed: !subject.is_empty() && subject == issuer,
+        not_after: cert.validity().not_after.to_string(),
+        subject,
+        issuer,
+        protocol,
+    })
 }
 
 fn guess_from_banner(b: &str) -> Option<String> {
@@ -939,5 +1080,18 @@ mod tests {
         assert!(t.self_signed);
         assert_eq!(t.protocol, "TLSv1.3");
         assert!(t.not_after.contains("2034"));
+    }
+
+    /// Sieć: natywny odczyt certyfikatu z publicznego serwera (1.1.1.1:443).
+    #[tokio::test]
+    #[ignore]
+    async fn native_tls_live() {
+        let mut log = Vec::new();
+        let t = run_native_tls(Ipv4Addr::new(1, 1, 1, 1), 443, &mut log).await;
+        println!("{log:#?}");
+        let t = t.expect("certyfikat");
+        assert!(t.subject.contains("CN="));
+        assert!(!t.self_signed);
+        assert!(t.protocol.starts_with("TLSv1."));
     }
 }

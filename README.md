@@ -17,6 +17,7 @@
 | :--- | :--- | :--- |
 | **Windows 10/11** | [**NETRUNNER-Windows-Setup.exe**](https://github.com/procrastinating-pro/netrunner-async-scanner/raw/main/NETRUNNER-Windows-Setup.exe) | kliknij dwukrotnie pobrany plik |
 | **Debian / Ubuntu** | [**NETRUNNER-Linux.deb**](https://github.com/procrastinating-pro/netrunner-async-scanner/raw/main/NETRUNNER-Linux.deb) | kliknij dwukrotnie pobrany plik albo `sudo apt install ./NETRUNNER-Linux.deb` |
+| **Raspberry Pi** (Pi 3/4/5, system 64-bit) | [**NETRUNNER-RaspberryPi.deb**](https://github.com/procrastinating-pro/netrunner-async-scanner/raw/main/NETRUNNER-RaspberryPi.deb) | `sudo apt install ./NETRUNNER-RaspberryPi.deb` |
 
 > 💖 **Wsparcie projektu:** jeśli NETRUNNER Ci się przydaje, możesz wesprzeć rozwój przez [GitHub Sponsors](https://github.com/sponsors/procrastinating-pro).
 
@@ -93,21 +94,25 @@ Najnowsze instalatory leżą w katalogu głównym repozytorium (linki w sekcji [
 sudo apt install ./NETRUNNER-Linux.deb
 ```
 
-Instaluje `async-scanner` (TUI) i `netrunner-gui` (GUI) do `/usr/bin` oraz skrót **NETRUNNER // SUITE** w menu aplikacji (startuje w `~/netrunner`, tam trafiają raporty). `apt` dociąga wymagane `iproute2` i `iputils-ping` oraz zalecane `nmap`, `openssl`, `avahi-utils` i biblioteki GUI. Odinstalowanie: `sudo apt remove netrunner-suite`.
+Na Raspberry Pi (Raspberry Pi OS 64-bit lub Ubuntu, Pi 3/4/5) tak samo, z plikiem `NETRUNNER-RaspberryPi.deb`. Bez monitora uruchamiaj przez SSH wersję terminalową: `async-scanner`.
+
+Instaluje `async-scanner` (TUI) i `netrunner-gui` (GUI) do `/usr/bin` oraz skrót **NETRUNNER // SUITE** w menu aplikacji (startuje w `~/netrunner`, tam trafiają raporty). `apt` sam doinstalowuje wszystko, czego program potrzebuje: `nmap`, `openssl`, `avahi-utils`, `iproute2`, `iputils-ping`, fonty i biblioteki GUI. Odinstalowanie: `sudo apt remove netrunner-suite`.
 
 **Windows 10/11 x64 (`NETRUNNER-Windows-Setup.exe`)**
 
-Kliknij dwukrotnie instalator — bez kreatora i bez pytań o uprawnienia administratora. Instaluje dla bieżącego użytkownika, tworzy skróty w menu Start (GUI i wersja terminalowa) i na pulpicie, dodaje `async-scanner` do `PATH` i od razu uruchamia GUI. Przy pierwszym uruchomieniu Windows SmartScreen może pokazać ostrzeżenie (instalator nie jest podpisany cyfrowo): *Więcej informacji → Uruchom mimo to*. Raporty trafiają do `Dokumenty\NETRUNNER\reports`. Głęboka weryfikacja usług wymaga zainstalowanego [nmap](https://nmap.org/download.html) (i opcjonalnie OpenSSL) w `PATH`. Odinstalowanie: *Ustawienia → Aplikacje*.
+Kliknij dwukrotnie instalator — bez kreatora. Instaluje dla bieżącego użytkownika, tworzy skróty w menu Start (GUI i wersja terminalowa) i na pulpicie, dodaje `async-scanner` do `PATH` i od razu uruchamia GUI. Przy pierwszym uruchomieniu Windows SmartScreen może pokazać ostrzeżenie (instalator nie jest podpisany cyfrowo): *Więcej informacji → Uruchom mimo to*. Raporty trafiają do `Dokumenty\NETRUNNER\reports`. Odinstalowanie: *Ustawienia → Aplikacje*.
+
+Jeśli w systemie nie ma [Nmap](https://nmap.org/), instalator pobiera jego oficjalny instalator z nmap.org i uruchamia go: Windows zapyta o zgodę (UAC), a w oknach instalatora Nmap i dołączonego sterownika Npcap kliknij *I Agree → Next → Install → Finish*. Licencja Nmap nie pozwala dołączyć go do innego instalatora ani zainstalować bez tych okien. OpenSSL na Windows nie jest potrzebny — certyfikaty TLS program odczytuje sam.
 
 Na Windows nazwy hostów są rozwiązywane przez systemowy resolver (DNS, LLMNR, NetBIOS), a nie przez avahi.
 
 **Budowanie pakietów samodzielnie**
 
 ```bash
-packaging/deb/build-deb.sh                 # → dist/netrunner-suite_<wersja>_amd64.deb
+packaging/deb/build-deb.sh                 # → dist/netrunner-suite_<wersja>_<arch>.deb (arch systemu)
 ```
 
-Instalator Windows buduje workflow GitHub Actions [`Pakiety`](.github/workflows/packages.yml) (ręcznie: *Actions → Pakiety → Run workflow*; po wypchnięciu tagu `v*` oba pakiety trafiają do Release i do katalogu głównego repo). Na Windows lokalnie: `cargo build --release`, potem `iscc /DAppVersion=<wersja> packaging\windows\netrunner.iss` (Inno Setup 6).
+Instalator Windows buduje workflow GitHub Actions [`Pakiety`](.github/workflows/packages.yml) (ręcznie: *Actions → Pakiety → Run workflow*; po wypchnięciu tagu `v*` wszystkie pakiety trafiają do Release i do katalogu głównego repo). Na Windows lokalnie: `cargo build --release`, potem `iscc /DAppVersion=<wersja> packaging\windows\netrunner.iss` (Inno Setup 6).
 
 ---
 
@@ -118,25 +123,25 @@ Instalator Windows buduje workflow GitHub Actions [`Pakiety`](.github/workflows/
 ```bash
 sudo apt update
 
-# Wymagane: narzędzia sieciowe + kompilator C (potrzebny przy budowaniu biblioteki kryptograficznej)
-sudo apt install -y build-essential curl git iproute2 iputils-ping
+# Kompilator C (potrzebny przy budowaniu biblioteki kryptograficznej) i narzędzia
+sudo apt install -y build-essential curl git
 
-# Zalecane: nazwy hostów .local (mDNS), głęboka weryfikacja usług, font z symbolami dla GUI
-sudo apt install -y avahi-utils nmap openssl fonts-dejavu-core
+# Narzędzia, z których korzysta program
+sudo apt install -y iproute2 iputils-ping avahi-utils nmap openssl fonts-dejavu-core
 
-# Tylko dla GUI: biblioteki okna i OpenGL (na pulpicie zwykle są już zainstalowane)
+# Biblioteki okna i OpenGL dla GUI (na pulpicie zwykle są już zainstalowane)
 sudo apt install -y libgl1 libegl1 libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 \
                     libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-egl1
 ```
 
-| Pakiet | Do czego | Bez niego |
-| :--- | :--- | :--- |
-| `iproute2` | wykrywanie podsieci (`ip addr`), tablica ARP (`ip neigh`) | program nie znajdzie podsieci |
-| `iputils-ping` | wykrywanie żywych hostów | żaden host nie zostanie wykryty |
-| `build-essential` | kompilacja | `cargo build` się nie powiedzie |
-| `avahi-utils` | nazwy `.local` (wymaga działającego `avahi-daemon`) | tylko nazwy z reverse DNS |
-| `nmap`, `openssl` | głęboka weryfikacja usług w GUI | działają tylko sondy wbudowane |
-| `fonts-dejavu-core` | symbole ✔ ✖ ⚡ w GUI | w miejscu symboli pojawią się kwadraty |
+| Pakiet | Do czego |
+| :--- | :--- |
+| `iproute2` | wykrywanie podsieci (`ip addr`), tablica ARP (`ip neigh`) |
+| `iputils-ping` | wykrywanie żywych hostów |
+| `build-essential` | kompilacja |
+| `avahi-utils` | nazwy `.local` (wymaga działającego `avahi-daemon`) |
+| `nmap`, `openssl` | głęboka weryfikacja usług w GUI (wersje usług, skrypty `x11-access`/`ssl-cert`, certyfikaty TLS) |
+| `fonts-dejavu-core` | symbole ✔ ✖ ⚡ w GUI |
 
 ### 2. Rust (przez rustup)
 

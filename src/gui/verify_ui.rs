@@ -423,12 +423,13 @@ impl GuiApp {
                 if self.vui.tools.openssl {
                     "openssl s_client (certyfikat TLS)"
                 } else {
-                    "openssl — brak w systemie"
+                    "openssl — brak (certyfikat odczyta sonda wbudowana)"
                 },
-                "Subject/Issuer/ważność certyfikatu dla usług szyfrowanych (np. 443, 8883).",
+                "Subject/Issuer/ważność certyfikatu dla usług szyfrowanych (np. 443, 8883). \
+                 Bez openssl certyfikat odczytuje wbudowany handshake TLS 1.2/1.3.",
             );
             ui.label(
-                RichText::new("zawsze: banner, HTTP, wykrycie TLS, handshake X11, tcpwrapped")
+                RichText::new("zawsze: banner, HTTP, certyfikat TLS, handshake X11, tcpwrapped")
                     .small()
                     .color(GRID_DIM),
             );

@@ -6,6 +6,10 @@
 ;
 ; Instalacja jednym kliknięciem: bez stron kreatora, bez UAC (dla bieżącego użytkownika),
 ; skróty i PATH tworzone zawsze, po instalacji GUI startuje samo.
+;
+; Nmap (głęboka weryfikacja usług) nie jest dołączony — jego licencja i licencja Npcap nie
+; pozwalają na redystrybucję. Gdy go brak, instalator pobiera oficjalny instalator z nmap.org
+; (sprawdzając SHA-256) i uruchamia go; darmowy instalator Nmap nie ma trybu cichego.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -49,6 +53,12 @@ Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+polish.NmapDownloading=Pobieranie Nmap z nmap.org...
+english.NmapDownloading=Downloading Nmap from nmap.org...
+polish.NmapInstalling=Instalacja Nmap — dokończ ją w oknie instalatora Nmap...
+english.NmapInstalling=Installing Nmap — finish it in the Nmap installer window...
+polish.NmapFailed=Nie udało się zainstalować Nmap. Głęboka weryfikacja usług będzie działać bez niego; Nmap możesz zainstalować później z https://nmap.org/download.html
+english.NmapFailed=Nmap could not be installed. Deep service verification will work without it; you can install Nmap later from https://nmap.org/download.html
 polish.TuiShortcut=NETRUNNER (terminal)
 english.TuiShortcut=NETRUNNER (terminal)
 
@@ -68,11 +78,10 @@ Name: "{group}\{cm:TuiShortcut}"; Filename: "{app}\async-scanner.exe"; WorkingDi
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"
 
-[Run]
-Filename: "{app}\netrunner-gui.exe"; WorkingDir: "{userdocs}\NETRUNNER"; Flags: nowait skipifsilent
-
 [Code]
 const
+  NmapUrl = 'https://nmap.org/dist/nmap-7.993-setup.exe';
+  NmapSha256 = '22e5928d1738a1b94ffd3643014f52cb87d467dbec4cff9e5f721fe0b3782f1b';
   UserEnvKey = 'Environment';
   SystemEnvKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
 
@@ -121,10 +130,52 @@ begin
   RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Paths);
 end;
 
+function NmapInstalled: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{commonpf32}\Nmap\nmap.exe')) or
+            FileExists(ExpandConstant('{commonpf64}\Nmap\nmap.exe'));
+end;
+
+procedure InstallNmap;
+var
+  ResultCode: Integer;
+begin
+  if NmapInstalled then
+    Exit;
+  WizardForm.StatusLabel.Caption := CustomMessage('NmapDownloading');
+  try
+    DownloadTemporaryFile(NmapUrl, 'nmap-setup.exe', NmapSha256, nil);
+  except
+    Log('Nmap download failed: ' + GetExceptionMessage);
+    if not WizardSilent then
+      MsgBox(CustomMessage('NmapFailed'), mbError, MB_OK);
+    Exit;
+  end;
+  WizardForm.StatusLabel.Caption := CustomMessage('NmapInstalling');
+  // Nmap instaluje się dla całego systemu — wymaga UAC.
+  if (not ShellExec('runas', ExpandConstant('{tmp}\nmap-setup.exe'), '', '',
+                    SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode)) or
+     (not NmapInstalled) then
+  begin
+    Log('Nmap install failed, code ' + IntToStr(ResultCode));
+    if not WizardSilent then
+      MsgBox(CustomMessage('NmapFailed'), mbError, MB_OK);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then
+  begin
     AddToPath(ExpandConstant('{app}'));
+    InstallNmap;
+    // GUI startuje dopiero po Nmap, żeby od razu go wykrył.
+    if not WizardSilent then
+      Exec(ExpandConstant('{app}\netrunner-gui.exe'), '', ExpandConstant('{userdocs}\NETRUNNER'),
+           SW_SHOWNORMAL, ewNoWait, ResultCode);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
